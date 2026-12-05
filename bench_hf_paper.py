@@ -13,7 +13,7 @@ Exports per-seed trajectories and mean +/- std tables to JSON and Markdown.
 Usage (T4/A100 GPU recommended for full 3-seed paper table):
     python bench_hf_paper.py
     python bench_hf_paper.py --seeds 42 43 44 --steps 30 --n-train 500 --n-test 200
-    python bench_hf_paper.py --model Qwen/Qwen2.5-0.5B --steps 30 --eps-k 0.15
+    python bench_hf_paper.py --model Qwen/Qwen2.5-0.5B --steps 30 --eps-k 0.20
 """
 
 from __future__ import annotations
@@ -462,6 +462,11 @@ def run_mizpah_or_seq(
             w = MizpahHFWitness.from_bytes(raw, device=device, task_name=w.task_name)
             witnesses.append(w)
             bytes_per_task.append(len(raw))
+            print(
+                f"  [Sealed {w.task_name} | seed={seed}] wire={len(raw):,} B "
+                f"({len(raw)/1024:.2f} KB <= 64.00 KB) | val_maxvol={w.maxvol_bound:.3f}",
+                flush=True,
+            )
 
         s_accs, s_ces, s_vnlls = [], [], []
         for ev_t in tasks[: stage_idx + 1]:
@@ -664,7 +669,6 @@ def run_er_isobyte(
     for stage_idx, task in enumerate(tasks):
         optimizer.state.clear()
 
-        # Pre-concat prior replay pool for uniform O(1) sampling
         if replay_buffers:
             rep_ids = torch.cat([b.input_ids for b in replay_buffers], dim=0)
             rep_mask = torch.cat([b.attention_mask for b in replay_buffers], dim=0)
@@ -824,7 +828,7 @@ def main() -> None:
     parser.add_argument("--n-train", type=int, default=500)
     parser.add_argument("--n-val", type=int, default=64 if is_cpu else 128)
     parser.add_argument("--n-test", type=int, default=100 if is_cpu else 200)
-    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--lora-rank", type=int, default=8)
     parser.add_argument("--d-k", type=int, default=8 if is_cpu else 16)
     parser.add_argument("--max-verbalizer", type=int, default=8)
@@ -842,7 +846,8 @@ def main() -> None:
     print(
         f"Device={device} | Model={args.model} | Seeds={args.seeds} | "
         f"steps={args.steps} | bsz={args.batch_size} | max_len={args.max_len} | "
-        f"d_k={args.d_k} | V_k={args.max_verbalizer} | r_tan={args.tangent_rank} | eps_k={args.eps_k}",
+        f"lr={args.lr} | d_k={args.d_k} | V_k={args.max_verbalizer} | "
+        f"r_tan={args.tangent_rank} | eps_k={args.eps_k}",
         flush=True,
     )
 

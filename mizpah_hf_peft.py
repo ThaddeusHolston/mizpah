@@ -5,13 +5,15 @@ Features:
 1. True pre-lm_head hidden-state slicing: gathers only the (d_k, D) decision-token
    hidden states (and (B*G, gen_len, D) completion states in GRPO) before projecting
    through lm_head, avoiding full-sequence full-vocab materialization.
-2. Exception-safe dropout toggling around probe and rollout passes for deterministic
+2. Exact P_perp row mean-centering in open-vocabulary logit compression and vmap(jvp),
+   removing the zero-curvature softmax shift gauge mode while preserving beta_CE = 0.5.
+3. Exception-safe dropout toggling around probe and rollout passes for deterministic
    c_k(theta) and exact importance-sampling ratios even when lora_dropout > 0.
-3. Strict <= 64.0 KB/task binary wire-format witnesses (MZP3) with probe-space
+4. Strict <= 64.0 KB/task binary wire-format witnesses (MZP3) with probe-space
    Fenchel duals (xi_dual, mu_dual) for basis-agnostic Boyle-Dykstra warm-starting.
-4. Scoped torch.nn.attention.sdpa_kernel(SDPBackend.MATH) strictly around vmap(jvp)
+5. Scoped torch.nn.attention.sdpa_kernel(SDPBackend.MATH) strictly around vmap(jvp)
    so main SFT/GRPO forward/backward passes retain FlashAttention speed.
-5. Decoupled stage-anchored trust region (weight_decay=0.0), c_post-driven
+6. Decoupled stage-anchored trust region (weight_decay=0.0), c_post-driven
    Rockafellar-Wets duals, gated step-space AdamW momentum projection, and
    reference-free Ellipsoid-GRPO (beta_KL = 0) sharing the same calibrated witnesses.
 """
@@ -154,7 +156,7 @@ def unflatten_to_shapes(
 
 
 # ---------------------------------------------------------------------------
-# 2. Exact Open-Vocabulary Logit Compression & Wire-Audited Witness
+# 2. Exact Open-Vocabulary Logit Compression (P_perp) & Wire-Audited Witness
 # ---------------------------------------------------------------------------
 
 
@@ -170,7 +172,11 @@ def compress_open_vocab_logits(
     verbalizer_ids: torch.Tensor,
     tail_ids: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
-    """Maps (B, V) logits -> (B, |V_k| + 1) in float32 using static index_select."""
+    """
+    Maps (B, V) logits -> row mean-centered (B, |V_k| + 1) in float32 via P_perp.
+    Removes the zero-curvature softmax shift gauge mode (1 in ker(H_CE)) while
+    leaving softmax probabilities, gradients, and the beta_CE = 0.5 bound exact.
+    """
     logits_f32 = full_logits.float()
     v_idx = verbalizer_ids.to(device=logits_f32.device, dtype=torch.long)
     if tail_ids is None:
@@ -179,7 +185,8 @@ def compress_open_vocab_logits(
         tail_ids = tail_ids.to(device=logits_f32.device, dtype=torch.long)
     z_active = logits_f32.index_select(-1, v_idx)
     z_tail = torch.logsumexp(logits_f32.index_select(-1, tail_ids), dim=-1, keepdim=True)
-    return torch.cat([z_active, z_tail], dim=-1)
+    z_tilde = torch.cat([z_active, z_tail], dim=-1)
+    return z_tilde - z_tilde.mean(dim=-1, keepdim=True)
 
 
 @dataclass
@@ -1113,6 +1120,7 @@ class MizpahHFPeftTrainer:
                 full_logits.index_select(-1, tail_ids), dim=-1, keepdim=True
             )
             z_tilde = torch.cat([z_active, z_tail], dim=-1)
+            z_tilde = z_tilde - z_tilde.mean(dim=-1, keepdim=True)
             return (W_k @ z_tilde).reshape(-1)
 
         def single_tangent_jvp(flat_dir: torch.Tensor) -> torch.Tensor:
