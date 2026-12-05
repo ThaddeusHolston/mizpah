@@ -1,22 +1,24 @@
 """
-mizpah_hf_peft.py — Production HuggingFace PeftModel Wrapper for MIZPAH-NL-LORA / Ellipsoid-GRPO (v1.1).
+mizpah_hf_peft.py — Production HuggingFace PeftModel Wrapper for MIZPAH-NL-LORA / Ellipsoid-GRPO (v1.2).
 
 Features:
-1. True pre-lm_head hidden-state slicing: gathers only the (d_k, D) decision-token
-   hidden states (and (B*G, gen_len, D) completion states in GRPO) before projecting
-   through lm_head, avoiding full-sequence full-vocab materialization.
-2. Exact P_perp row mean-centering in open-vocabulary logit compression and vmap(jvp),
-   removing the zero-curvature softmax shift gauge mode while preserving beta_CE = 0.5,
-   with minimal target-only verbalizer calibration (max_verbalizer=None) by default.
-3. Exception-safe dropout toggling around probe and rollout passes for deterministic
-   c_k(theta) and exact importance-sampling ratios even when lora_dropout > 0.
-4. Strict <= 64.0 KB/task binary wire-format witnesses (MZP3) with probe-space
-   Fenchel duals (xi_dual, mu_dual) for basis-agnostic Boyle-Dykstra warm-starting.
-5. Scoped torch.nn.attention.sdpa_kernel(SDPBackend.MATH) strictly around vmap(jvp)
-   so main SFT/GRPO forward/backward passes retain FlashAttention speed.
-6. Decoupled stage-anchored trust region (weight_decay=0.0), c_post-driven
-   Rockafellar-Wets duals, gated step-space AdamW momentum projection, and
-   reference-free Ellipsoid-GRPO (beta_KL = 0) sharing the same calibrated witnesses.
+1. True pre-lm_head hidden-state slicing with causal post-eval_pos probe trimming:
+   gathers only the (d_k, D) decision-token hidden states (and skips lm_head on
+   H_tr during calibration), avoiding full-sequence full-vocab materialization.
+2. Fast exact P_perp row mean-centering in open-vocabulary logit compression via
+   |V_k|-column index_fill (eliminating 151k-column tail gather/scatter-add).
+3. Native fused-SDPA Reverse-Mode Newton-Dykstra projection (default v1.2):
+   replaces slow vmap(jvp) + SDPBackend.MATH with 1 reverse-mode backward pass
+   per active witness, an exact K x K float64 Boyle-Dykstra/Hildreth half-space
+   QP, an optional 2% interior cushion to prevent 1-step boundary chatter, and a
+   cheap no_grad bisection safeguard. Legacy `projection_mode="tangent_jvp"` is
+   retained for exact A/B ablations.
+4. Exact zero-approximation Step 2 AL fast-path: reuses verified c_post from the
+   previous step (via exact LoRA weight equality) and skips zero-gradient AL
+   backward passes whenever ReLU(lam + rho * c_k) == 0.
+5. Strict <= 64.0 KB/task binary wire-format witnesses (MZP3) with exception-safe
+   dropout toggling, decoupled stage-anchored trust region (weight_decay=0.0),
+   gated step-space AdamW momentum projection, and reference-free Ellipsoid-GRPO.
 """
 
 from __future__ import annotations
@@ -97,12 +99,12 @@ class _PreHeadProbeModule(nn.Module):
         self.backbone = backbone
         self.lm_head = lm_head
 
-    def forward_features_and_logits(
+    def forward_features(
         self,
         input_ids: torch.Tensor,
         attention_mask: torch.Tensor,
         eval_pos: torch.Tensor,
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
+    ) -> torch.Tensor:
         out = self.backbone(
             input_ids=input_ids,
             attention_mask=attention_mask,
@@ -111,7 +113,15 @@ class _PreHeadProbeModule(nn.Module):
         )
         h = out.last_hidden_state  # (B, L, D)
         pos_idx = eval_pos.long().view(-1, 1, 1).expand(-1, 1, h.size(-1))
-        h_target = h.gather(dim=1, index=pos_idx).squeeze(1)  # (B, D)
+        return h.gather(dim=1, index=pos_idx).squeeze(1)  # (B, D)
+
+    def forward_features_and_logits(
+        self,
+        input_ids: torch.Tensor,
+        attention_mask: torch.Tensor,
+        eval_pos: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        h_target = self.forward_features(input_ids, attention_mask, eval_pos)
         logits = self.lm_head(h_target)  # (B, V) — never materializes (B, L, V)
         return h_target, logits
 
@@ -175,17 +185,21 @@ def compress_open_vocab_logits(
 ) -> torch.Tensor:
     """
     Maps (B, V) logits -> row mean-centered (B, |V_k| + 1) in float32 via P_perp.
-    Removes the zero-curvature softmax shift gauge mode (1 in ker(H_CE)) while
-    leaving softmax probabilities, gradients, and the beta_CE = 0.5 bound exact.
+    Uses |V_k|-entry index_fill instead of a (V - |V_k|)-column index_select to avoid
+    large-vocabulary gather/scatter-add overhead while keeping values & gradients exact.
     """
     logits_f32 = full_logits.float()
     v_idx = verbalizer_ids.to(device=logits_f32.device, dtype=torch.long)
-    if tail_ids is None:
-        tail_ids = get_tail_indices(logits_f32.size(-1), v_idx)
-    else:
-        tail_ids = tail_ids.to(device=logits_f32.device, dtype=torch.long)
     z_active = logits_f32.index_select(-1, v_idx)
-    z_tail = torch.logsumexp(logits_f32.index_select(-1, tail_ids), dim=-1, keepdim=True)
+    if v_idx.numel() < logits_f32.size(-1):
+        masked_tail = logits_f32.index_fill(-1, v_idx, float("-inf"))
+        z_tail = torch.logsumexp(masked_tail, dim=-1, keepdim=True)
+    else:
+        if tail_ids is None:
+            tail_ids = get_tail_indices(logits_f32.size(-1), v_idx)
+        else:
+            tail_ids = tail_ids.to(device=logits_f32.device, dtype=torch.long)
+        z_tail = torch.logsumexp(logits_f32.index_select(-1, tail_ids), dim=-1, keepdim=True)
     z_tilde = torch.cat([z_active, z_tail], dim=-1)
     return z_tilde - z_tilde.mean(dim=-1, keepdim=True)
 
@@ -211,6 +225,12 @@ class MizpahHFWitness:
     eps_k: float
     maxvol_bound: float
     _tail_ids: Optional[torch.Tensor] = field(default=None, repr=False, compare=False)
+    _max_probe_len: Optional[int] = field(default=None, repr=False, compare=False)
+    _probe_ids_long: Optional[torch.Tensor] = field(default=None, repr=False, compare=False)
+    _probe_pos_long: Optional[torch.Tensor] = field(default=None, repr=False, compare=False)
+    _probe_mask_cache: Optional[Tuple[Optional[int], torch.Tensor]] = field(
+        default=None, repr=False, compare=False
+    )
 
     def tail_ids(self, device: torch.device) -> torch.Tensor:
         if self._tail_ids is None or self._tail_ids.device != device:
@@ -218,6 +238,33 @@ class MizpahHFWitness:
                 self.vocab_size, self.verbalizer_ids.to(device=device)
             )
         return self._tail_ids
+
+    def prepared_probes(
+        self, pad_token_id: Optional[int]
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Returns cached causal-trimmed (probe_ids_long, probe_mask, probe_pos_long)."""
+        if self._max_probe_len is None:
+            self._max_probe_len = min(
+                int(self.probe_token_ids.size(1)),
+                int(self.probe_eval_pos.max().item()) + 1,
+            )
+        if (
+            self._probe_ids_long is None
+            or self._probe_ids_long.device != self.probe_token_ids.device
+        ):
+            self._probe_ids_long = self.probe_token_ids[:, : self._max_probe_len].long().contiguous()
+            self._probe_pos_long = self.probe_eval_pos.long().contiguous()
+            self._probe_mask_cache = None
+
+        if (
+            self._probe_mask_cache is None
+            or self._probe_mask_cache[0] != pad_token_id
+            or self._probe_mask_cache[1].device != self._probe_ids_long.device
+        ):
+            mask = _make_attention_mask(self._probe_ids_long, pad_token_id)
+            self._probe_mask_cache = (pad_token_id, mask)
+
+        return self._probe_ids_long, self._probe_mask_cache[1], self._probe_pos_long
 
     def to(self, device: torch.device) -> "MizpahHFWitness":
         self.probe_token_ids = self.probe_token_ids.to(device)
@@ -232,6 +279,9 @@ class MizpahHFWitness:
         self.rho = self.rho.to(device)
         self.mu_dual = self.mu_dual.to(device)
         self._tail_ids = None
+        self._probe_ids_long = None
+        self._probe_pos_long = None
+        self._probe_mask_cache = None
         return self
 
     def episodic_bytes(self) -> int:
@@ -426,31 +476,47 @@ def calibrate_hf_peft_witness(
     rho_init: float = 10.0,
     eps_mv: float = 1e-2,
     batch_size: int = 32,
+    trim_probes: bool = True,
 ) -> MizpahHFWitness:
     """
     Calibrates a <= 64 KB/task witness via batched pre-lm_head hidden-state slicing.
 
     When `max_verbalizer` is None (default) or <= 0, uses strictly the exact unique
     target verbalizer token IDs present in `val_targets` (zero filler tokens).
+    When `trim_probes` is True, strips trailing tokens beyond max(probe_eval_pos),
+    which is bit-identical under causal attention and reduces both probe latency
+    and serialized witness bytes.
     """
     backbone, lm_head, vocab_size = resolve_hf_backbone_and_head(model)
     probe_mod = _PreHeadProbeModule(backbone, lm_head)
     device = next(model.parameters()).device
 
-    def _collect(ids_all: torch.Tensor, pos_all: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
-        feats_list, logits_list = [], []
+    def _collect(
+        ids_all: torch.Tensor, pos_all: torch.Tensor, need_logits: bool
+    ) -> Tuple[torch.Tensor, Optional[torch.Tensor]]:
+        feats_list: List[torch.Tensor] = []
+        logits_list: List[torch.Tensor] = []
         for s in range(0, ids_all.size(0), batch_size):
             b_ids = ids_all[s : s + batch_size].to(device=device, dtype=torch.long)
             b_pos = pos_all[s : s + batch_size].to(device=device, dtype=torch.long)
-            b_mask = _make_attention_mask(b_ids, pad_token_id)
-            h_t, l_t = probe_mod.forward_features_and_logits(b_ids, b_mask, b_pos)
-            feats_list.append(h_t.float())
-            logits_list.append(l_t.float())
-        return torch.cat(feats_list, dim=0), torch.cat(logits_list, dim=0)
+            b_max_len = min(int(b_ids.size(1)), int(b_pos.max().item()) + 1)
+            b_ids_trim = b_ids[:, :b_max_len]
+            b_mask = _make_attention_mask(b_ids_trim, pad_token_id)
+            if need_logits:
+                h_t, l_t = probe_mod.forward_features_and_logits(b_ids_trim, b_mask, b_pos)
+                feats_list.append(h_t.float())
+                logits_list.append(l_t.float())
+            else:
+                h_t = probe_mod.forward_features(b_ids_trim, b_mask, b_pos)
+                feats_list.append(h_t.float())
+        feats = torch.cat(feats_list, dim=0)
+        logits = torch.cat(logits_list, dim=0) if need_logits else None
+        return feats, logits
 
     with _deterministic_probe_mode(model):
-        H_tr, _ = _collect(train_ids, train_eval_pos)
-        H_val, val_logits = _collect(val_ids, val_eval_pos)
+        H_tr, _ = _collect(train_ids, train_eval_pos, need_logits=False)
+        H_val, val_logits = _collect(val_ids, val_eval_pos, need_logits=True)
+        assert val_logits is not None
 
         n_val = val_ids.size(0)
         val_targets_dev = val_targets.to(device=device, dtype=torch.long)
@@ -469,9 +535,8 @@ def calibrate_hf_peft_witness(
             else:
                 verbalizer_ids = uniq_targets.sort().values.to(torch.int32)
 
-        tail_ids = get_tail_indices(vocab_size, verbalizer_ids)
         local_y = torch.searchsorted(verbalizer_ids.long(), val_targets_dev)
-        z_tilde_val = compress_open_vocab_logits(val_logits, verbalizer_ids, tail_ids).double()
+        z_tilde_val = compress_open_vocab_logits(val_logits, verbalizer_ids).double()
 
         grad_z_val = F.softmax(z_tilde_val, dim=-1)
         grad_z_val[torch.arange(n_val, device=device), local_y] -= 1.0
@@ -500,15 +565,17 @@ def calibrate_hf_peft_witness(
         W_pinv_T = torch.rsqrt(vals_keep).unsqueeze(1) * vecs_keep.T
 
         Z_cpu = Z_k.cpu()
-        probe_ids = train_ids[Z_cpu].to(device=device, dtype=torch.int32).contiguous()
         probe_pos = train_eval_pos[Z_cpu].to(device=device, dtype=torch.int16).contiguous()
+        raw_probe_ids = train_ids[Z_cpu]
+        if trim_probes:
+            max_p = min(int(raw_probe_ids.size(1)), int(probe_pos.max().item()) + 1)
+            raw_probe_ids = raw_probe_ids[:, :max_p]
+        probe_ids = raw_probe_ids.to(device=device, dtype=torch.int32).contiguous()
         probe_mask = _make_attention_mask(probe_ids.long(), pad_token_id)
         _, anchor_full_logits = probe_mod.forward_features_and_logits(
             probe_ids.long(), probe_mask, probe_pos.long()
         )
-        Y_anchor = compress_open_vocab_logits(
-            anchor_full_logits, verbalizer_ids, tail_ids
-        ).double()
+        Y_anchor = compress_open_vocab_logits(anchor_full_logits, verbalizer_ids).double()
 
     wg = W_pinv_T @ g_k
     wg_sq = (wg * wg).sum()
@@ -534,15 +601,63 @@ def calibrate_hf_peft_witness(
         mu_dual=torch.zeros((), dtype=torch.float32, device=device),
         eps_k=eps_k,
         maxvol_bound=val_maxvol,
-        _tail_ids=tail_ids,
     )
     _ = witness.to_bytes(enforce_cap=True, max_bytes=ISO_MEMORY_CAP_BYTES)
     return witness
 
 
 # ---------------------------------------------------------------------------
-# 4. Tangent-Space MIZPAH-JVP (SDPBackend.MATH) & Boyle-Dykstra Projector
+# 4. Reverse-Mode Newton-Dykstra Half-Space Solver & Legacy Tangent-JVP Solver
 # ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def project_halfspaces_dykstra(
+    gram: torch.Tensor,
+    rhs: torch.Tensor,
+    num_sweeps: int = 64,
+    tol: float = 1e-10,
+) -> torch.Tensor:
+    """
+    Exact Boyle-Dykstra / Hildreth dual solver for Euclidean projection of theta_prop
+    onto an intersection of m tangent half-spaces:
+        min_theta  0.5 * ||theta - theta_prop||^2
+        s.t.       <g_k, theta - theta_prop> <= -rhs_k,  k = 1..m
+    Solution: theta = theta_prop - sum_k alpha_k * g_k with alpha_k >= 0.
+
+    Runs on CPU float64 for the tiny (m x m) Gram system to avoid GPU kernel-launch
+    overhead, then returns alpha on gram.device.
+    """
+    m = int(rhs.numel())
+    if m == 0:
+        return torch.zeros(0, dtype=torch.float64, device=gram.device)
+
+    M = gram.detach().to(device="cpu", dtype=torch.float64).numpy()
+    b = rhs.detach().to(device="cpu", dtype=torch.float64).numpy()
+    alpha = np.zeros(m, dtype=np.float64)
+    diag = np.diag(M)
+    max_diag = float(np.max(diag)) if m > 0 else 1.0
+    reg = 1e-12 * max(max_diag, 1.0)
+    diag_safe = diag + reg
+
+    for _ in range(num_sweeps):
+        max_change = 0.0
+        for k in range(m):
+            if diag[k] <= 1e-20:
+                continue
+            res_k = float(b[k] - np.dot(M[k], alpha))
+            a_old = alpha[k]
+            a_new = a_old + res_k / diag_safe[k]
+            if a_new < 0.0:
+                a_new = 0.0
+            diff = abs(a_new - a_old)
+            if diff > max_change:
+                max_change = diff
+            alpha[k] = a_new
+        if max_change <= tol:
+            break
+
+    return torch.from_numpy(alpha).to(device=gram.device, dtype=torch.float64)
 
 
 @dataclass
@@ -1012,7 +1127,12 @@ class MizpahHFConfig:
     al_dual_update_every: int = 4
     al_rho_growth: float = 1.05
     al_rho_max: float = 500.0
+    al_skip_inactive_backward: bool = True
     enable_post_step_jvp: bool = True
+    projection_mode: str = "newton_dykstra"  # "newton_dykstra" (fast native SDPA) or "tangent_jvp" (v1.1)
+    proj_interior_margin: float = 0.02       # Fraction of R_k to push inside boundary on active projection
+    proj_near_active_frac: float = 0.05      # Also linearize witnesses with c_k > -frac * R_k
+    proj_backtrack_steps: int = 3            # Cheap no_grad bisection safeguard toward theta_old
     project_adamw_momentum: bool = True
     momentum_proj_tol: float = 0.05
     momentum_damping: float = 0.5
@@ -1043,6 +1163,11 @@ class MizpahHFPeftTrainer:
         cfg: MizpahHFConfig,
         pad_token_id: Optional[int] = None,
     ) -> None:
+        if cfg.projection_mode not in ("newton_dykstra", "tangent_jvp"):
+            raise ValueError(
+                f"Unknown projection_mode={cfg.projection_mode!r}. "
+                "Expected 'newton_dykstra' or 'tangent_jvp'."
+            )
         self.model = model
         self.cfg = cfg
         self.pad_token_id = pad_token_id
@@ -1078,31 +1203,45 @@ class MizpahHFPeftTrainer:
         device = self.lora_params[0].device
         self.floor_buf = torch.tensor(cfg.grad_floor, dtype=torch.float32, device=device)
         self.step_count: int = 0
+        self._last_post_theta_flat: Optional[torch.Tensor] = None
+        self._last_c_post_by_witness: Dict[int, torch.Tensor] = {}
 
     def snapshot_stage_anchor(self, reset_optimizer: bool = True) -> None:
         """Snapshots LoRA weights as stage anchor and optionally resets AdamW moments."""
         for anc, p in zip(self.stage_anchor, self.lora_params):
             anc.copy_(p.detach())
         self.step_history.clear()
+        self._last_post_theta_flat = None
+        self._last_c_post_by_witness.clear()
         if reset_optimizer:
             self.optimizer.state.clear()
             self.floor_buf.fill_(self.cfg.grad_floor)
 
+    @torch.no_grad()
+    def _load_flat_lora(self, flat_vec: torch.Tensor) -> None:
+        for p, t_new in zip(self.lora_params, unflatten_to_shapes(flat_vec, self.lora_shapes)):
+            p.copy_(t_new.to(dtype=p.dtype))
+
     def evaluate_witness(
         self, witness: MizpahHFWitness
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Evaluates c_k(theta) <= 0 and q_hat_k using pre-lm_head hidden-state slicing."""
-        probe_ids = witness.probe_token_ids.long()
-        probe_mask = _make_attention_mask(probe_ids, self.pad_token_id)
-        full_logits = self.probe_module(probe_ids, probe_mask, witness.probe_eval_pos.long())
-        z_tilde = compress_open_vocab_logits(
-            full_logits, witness.verbalizer_ids, witness.tail_ids(full_logits.device)
-        )
+        """Evaluates c_k(theta) <= 0 and q_hat_k using causal-trimmed pre-lm_head slicing."""
+        probe_ids, probe_mask, probe_pos = witness.prepared_probes(self.pad_token_id)
+        full_logits = self.probe_module(probe_ids, probe_mask, probe_pos)
+        z_tilde = compress_open_vocab_logits(full_logits, witness.verbalizer_ids)
         diff = (witness.W_k @ z_tilde) - witness.B_k
         fro_sq = diff.square().sum()
         c_k = torch.sqrt(fro_sq + 1e-12) - witness.R_k
         q_hat_k = 0.5 * BETA_CE * fro_sq - witness.center_energy
         return c_k, q_hat_k
+
+    @torch.no_grad()
+    def _eval_all_witnesses_nograd(
+        self, witnesses: Sequence[MizpahHFWitness]
+    ) -> Tuple[List[torch.Tensor], List[torch.Tensor]]:
+        with _deterministic_probe_mode(self.model):
+            pairs = [self.evaluate_witness(w) for w in witnesses]
+        return [c.detach() for c, _ in pairs], [q.detach() for _, q in pairs]
 
     @torch.no_grad()
     def _compute_witness_tangent_jacobian(
@@ -1111,13 +1250,11 @@ class MizpahHFPeftTrainer:
         basis: torch.Tensor,
         witness: MizpahHFWitness,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Computes A_k = W_k * J_LoRA[B] via vmap(jvp) strictly under SDPBackend.MATH."""
+        """Legacy v1.1: computes A_k = W_k * J_LoRA[B] via vmap(jvp) under SDPBackend.MATH."""
         device = basis.device
         tail_ids = witness.tail_ids(device)
         v_idx = witness.verbalizer_ids.to(device=device, dtype=torch.long)
-        probe_ids = witness.probe_token_ids.long()
-        probe_pos = witness.probe_eval_pos.long()
-        probe_mask = _make_attention_mask(probe_ids, self.pad_token_id)
+        probe_ids, probe_mask, probe_pos = witness.prepared_probes(self.pad_token_id)
         W_k = witness.W_k
 
         def whitened_probe_fn(*lora_tensors: torch.Tensor) -> torch.Tensor:
@@ -1141,7 +1278,6 @@ class MizpahHFPeftTrainer:
             _, jvp_out = jvp(whitened_probe_fn, primals_tuple, typed_tangents)
             return jvp_out
 
-        # Scoped SDPBackend.MATH enables exact forward-mode AD without affecting main SDPA
         with _deterministic_probe_mode(self.model), sdpa_kernel(SDPBackend.MATH):
             base_whitened = whitened_probe_fn(*primals_tuple)
             y_k = witness.B_k.reshape(-1) - base_whitened
@@ -1159,10 +1295,174 @@ class MizpahHFPeftTrainer:
                 c_k, _ = self.evaluate_witness(witness)
                 c_k.backward()
                 grads.append(
-                    flatten_tensor_list([p.grad.detach().float() for p in self.lora_params])
+                    flatten_tensor_list([
+                        p.grad.detach().float() if p.grad is not None else torch.zeros_like(p, dtype=torch.float32)
+                        for p in self.lora_params
+                    ])
                 )
         self.optimizer.zero_grad(set_to_none=False)
         return grads
+
+    def _post_step_newton_dykstra_project(
+        self,
+        theta_old_flat: torch.Tensor,
+        witnesses: Sequence[MizpahHFWitness],
+        c_prop_list: List[torch.Tensor],
+        q_prop_list: List[torch.Tensor],
+        max_c_prop_t: torch.Tensor,
+    ) -> Tuple[bool, torch.Tensor, List[torch.Tensor], List[torch.Tensor], List[torch.Tensor]]:
+        """
+        Native fused-SDPA Reverse-Mode Newton-Dykstra feasibility projector.
+        Linearizes only active/near-active scalar constraints c_k(theta) <= 0 via
+        standard reverse-mode backward passes, projects theta_prop onto their
+        half-space intersection via exact K x K float64 Boyle-Dykstra/Hildreth,
+        and falls back to cheap no_grad bisection toward theta_old if nonlinearity
+        leaves max_k c_k > jvp_trigger_tol.
+        """
+        device = theta_old_flat.device
+        zero_alpha = torch.zeros((), dtype=torch.float32, device=device)
+
+        with torch.no_grad():
+            p_prop_snapshot = [p.detach().clone() for p in self.lora_params]
+            theta_prop_flat = flatten_tensor_list([p.float() for p in p_prop_snapshot])
+
+        theta_curr_flat = theta_prop_flat
+        c_curr_list = c_prop_list
+
+        best_theta_flat = theta_prop_flat
+        best_c_list = c_prop_list
+        best_q_list = q_prop_list
+        best_max_c = float(max_c_prop_t.item())
+
+        active_cuts: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+        dykstra_sweeps = max(32, self.cfg.dykstra_sweeps * 2)
+
+        for _ in range(self.cfg.max_jvp_iters):
+            selected_idx = [
+                k
+                for k, (w, c_val) in enumerate(zip(witnesses, c_curr_list))
+                if float(c_val.item()) > -self.cfg.proj_near_active_frac * float(w.R_k.item())
+            ]
+            if not selected_idx:
+                selected_idx = [int(torch.stack(c_curr_list).argmax().item())]
+
+            with _deterministic_probe_mode(self.model):
+                for k in selected_idx:
+                    w = witnesses[k]
+                    self.optimizer.zero_grad(set_to_none=False)
+                    c_k, _ = self.evaluate_witness(w)
+                    c_k.backward()
+                    g_k = flatten_tensor_list([
+                        p.grad.detach().float() if p.grad is not None else torch.zeros_like(p, dtype=torch.float32)
+                        for p in self.lora_params
+                    ])
+                    c_scalar = float(c_k.detach().item())
+                    eta_k = (
+                        self.cfg.proj_interior_margin * float(w.R_k.item())
+                        if c_scalar > 0.0
+                        else 0.0
+                    )
+                    b_k = (
+                        c_k.detach().double()
+                        + eta_k
+                        + torch.dot(g_k.double(), (theta_prop_flat - theta_curr_flat).double())
+                    )
+                    active_cuts[k] = (g_k, b_k)
+            self.optimizer.zero_grad(set_to_none=False)
+
+            with torch.no_grad():
+                cut_list = list(active_cuts.values())
+                G = torch.stack([g for g, _ in cut_list], dim=0)  # (m, P) float32
+                rhs = torch.stack([b for _, b in cut_list], dim=0)  # (m,) float64
+                gram = (G @ G.T).double()
+                alpha = project_halfspaces_dykstra(gram, rhs, num_sweeps=dykstra_sweeps)
+                delta = alpha.to(G.dtype) @ G
+                theta_cand_flat = theta_prop_flat - delta
+
+                if not bool(torch.isfinite(theta_cand_flat).all().item()):
+                    break
+
+                self._load_flat_lora(theta_cand_flat)
+                cand_c_list, cand_q_list = self._eval_all_witnesses_nograd(witnesses)
+                cand_max_c = float(torch.stack(cand_c_list).max().item())
+
+                if cand_max_c < best_max_c:
+                    best_theta_flat = theta_cand_flat
+                    best_c_list = cand_c_list
+                    best_q_list = cand_q_list
+                    best_max_c = cand_max_c
+
+                if cand_max_c <= self.cfg.jvp_trigger_tol:
+                    break
+
+                theta_curr_flat = theta_cand_flat
+                c_curr_list = cand_c_list
+
+        with torch.no_grad():
+            self._load_flat_lora(best_theta_flat)
+            c_post_list = best_c_list
+            q_post_list = best_q_list
+
+            # Nonlinear bisection safeguard toward theta_old if still infeasible
+            if best_max_c > self.cfg.jvp_trigger_tol and self.cfg.proj_backtrack_steps > 0:
+                lo = 0.0
+                hi = 1.0
+                direction = best_theta_flat - theta_old_flat
+                feasible_best: Optional[
+                    Tuple[torch.Tensor, List[torch.Tensor], List[torch.Tensor]]
+                ] = None
+
+                for _ in range(self.cfg.proj_backtrack_steps):
+                    mid = 0.5 * (lo + hi)
+                    cand_bt = theta_old_flat + mid * direction
+                    self._load_flat_lora(cand_bt)
+                    bt_c, bt_q = self._eval_all_witnesses_nograd(witnesses)
+                    bt_max = float(torch.stack(bt_c).max().item())
+                    if bt_max <= self.cfg.jvp_trigger_tol:
+                        lo = mid
+                        feasible_best = (cand_bt, bt_c, bt_q)
+                    else:
+                        hi = mid
+                        if bt_max < best_max_c:
+                            best_theta_flat = cand_bt
+                            best_c_list = bt_c
+                            best_q_list = bt_q
+                            best_max_c = bt_max
+
+                if feasible_best is not None:
+                    best_theta_flat, c_post_list, q_post_list = feasible_best
+                    self._load_flat_lora(best_theta_flat)
+                else:
+                    self._load_flat_lora(theta_old_flat)
+                    old_c, old_q = self._eval_all_witnesses_nograd(witnesses)
+                    old_max = float(torch.stack(old_c).max().item())
+                    if old_max < best_max_c:
+                        best_theta_flat = theta_old_flat
+                        c_post_list = old_c
+                        q_post_list = old_q
+                    else:
+                        self._load_flat_lora(best_theta_flat)
+                        c_post_list = best_c_list
+                        q_post_list = best_q_list
+
+            self.step_history.append(best_theta_flat - theta_old_flat)
+
+        mom_alpha = zero_alpha
+        if self.cfg.project_adamw_momentum:
+            should_proj_mom = (
+                True
+                if self.cfg.jvp_zero_sync_mode
+                else float(max_c_prop_t.item()) >= self.cfg.momentum_proj_tol
+            )
+            if should_proj_mom:
+                mom_alpha = project_adamw_momentum_after_jvp(
+                    optimizer=self.optimizer,
+                    lora_params=self.lora_params,
+                    p_prop_snapshot=p_prop_snapshot,
+                    damping=self.cfg.momentum_damping,
+                )
+
+        return True, mom_alpha, c_prop_list, c_post_list, q_post_list
 
     def _post_step_jvp_project(
         self,
@@ -1173,10 +1473,7 @@ class MizpahHFPeftTrainer:
         device = theta_old_flat.device
         zero_alpha = torch.zeros((), dtype=torch.float32, device=device)
 
-        with torch.no_grad(), _deterministic_probe_mode(self.model):
-            prop_pairs = [self.evaluate_witness(w) for w in witnesses]
-        c_prop_list = [c.detach() for c, _ in prop_pairs]
-        q_prop_list = [q.detach() for _, q in prop_pairs]
+        c_prop_list, q_prop_list = self._eval_all_witnesses_nograd(witnesses)
 
         if not self.cfg.enable_post_step_jvp:
             return False, zero_alpha, c_prop_list, c_prop_list, q_prop_list
@@ -1190,6 +1487,16 @@ class MizpahHFPeftTrainer:
         if not should_run:
             return False, zero_alpha, c_prop_list, c_prop_list, q_prop_list
 
+        if self.cfg.projection_mode == "newton_dykstra":
+            return self._post_step_newton_dykstra_project(
+                theta_old_flat=theta_old_flat,
+                witnesses=witnesses,
+                c_prop_list=c_prop_list,
+                q_prop_list=q_prop_list,
+                max_c_prop_t=max_c_prop_t,
+            )
+
+        # Legacy v1.1 tangent-subspace vmap(jvp) + SDPBackend.MATH solver
         with torch.no_grad():
             p_prop_snapshot = [p.detach().clone() for p in self.lora_params]
             theta_prop_flat = flatten_tensor_list([p.float() for p in p_prop_snapshot])
@@ -1251,15 +1558,8 @@ class MizpahHFPeftTrainer:
                 )
 
                 theta_proj_flat = theta_base_flat + (basis @ c_proj_tan)
-                for p, t_new in zip(
-                    self.lora_params, unflatten_to_shapes(theta_proj_flat, self.lora_shapes)
-                ):
-                    p.copy_(t_new.to(dtype=p.dtype))
-
-                with _deterministic_probe_mode(self.model):
-                    post_pairs = [self.evaluate_witness(w) for w in witnesses]
-                c_post_list = [c.detach() for c, _ in post_pairs]
-                q_post_list = [q.detach() for _, q in post_pairs]
+                self._load_flat_lora(theta_proj_flat)
+                c_post_list, q_post_list = self._eval_all_witnesses_nograd(witnesses)
 
             if iter_idx + 1 < self.cfg.max_jvp_iters:
                 if not self.cfg.jvp_zero_sync_mode:
@@ -1313,47 +1613,71 @@ class MizpahHFPeftTrainer:
                 float(self.optimizer.param_groups[0]["lr"]),
                 self.cfg.lambda_tr,
             )
+            self._last_post_theta_flat = None
+            self._last_c_post_by_witness.clear()
             return MizpahHFStepReport(task_loss.detach(), False, zero_alpha, [], [], [])
 
         g_task_list = [
             p.grad.detach().clone() if p.grad is not None else torch.zeros_like(p)
             for p in self.lora_params
         ]
-        g_task_flat = flatten_tensor_list([g.float() for g in g_task_list])
+        g_task_flat = (
+            flatten_tensor_list([g.float() for g in g_task_list])
+            if self.cfg.projection_mode == "tangent_jvp"
+            else theta_old_flat.new_empty(0)
+        )
 
-        # Step 2: Sequential O(1)-VRAM Rockafellar-Wets AL accumulation (deterministic dropout)
-        g_const_list = [torch.zeros_like(p) for p in self.lora_params]
+        # Step 2: Sequential O(1)-VRAM Rockafellar-Wets AL accumulation
+        # Exact fast-path: skips witnesses whose verified c_post guarantees ReLU(lam + rho*c_k) == 0.
+        cache_valid = (
+            self.cfg.al_skip_inactive_backward
+            and self._last_post_theta_flat is not None
+            and bool(torch.equal(theta_old_flat, self._last_post_theta_flat))
+        )
+        g_const_list: Optional[List[torch.Tensor]] = None
         with _deterministic_probe_mode(self.model):
             for witness in witnesses:
+                if cache_valid and id(witness) in self._last_c_post_by_witness:
+                    c_cached = self._last_c_post_by_witness[id(witness)]
+                    if float((witness.lam + witness.rho * c_cached).item()) <= 0.0:
+                        continue
                 self.optimizer.zero_grad(set_to_none=False)
                 c_k, _ = self.evaluate_witness(witness)
                 shifted = F.relu(witness.lam + witness.rho * c_k)
+                if self.cfg.al_skip_inactive_backward and float(shifted.item()) <= 0.0:
+                    continue
                 loss_al_k = (0.5 / witness.rho) * (shifted.square() - witness.lam.square())
                 loss_al_k.backward()
                 step_grads = [
                     p.grad.detach() if p.grad is not None else torch.zeros_like(p)
                     for p in self.lora_params
                 ]
-                torch._foreach_add_(g_const_list, step_grads)
+                if g_const_list is None:
+                    g_const_list = [g.clone() for g in step_grads]
+                else:
+                    torch._foreach_add_(g_const_list, step_grads)
 
-        # Step 3: Vectorized zero-sync Dual-Gradient Ratio Clipping + AdamW step
+        # Step 3: Vectorized Dual-Gradient Ratio Clipping + AdamW step
         with torch.no_grad():
             task_norm = torch.linalg.vector_norm(
                 torch.stack(torch._foreach_norm([g.float() for g in g_task_list]))
-            )
-            const_norm = torch.linalg.vector_norm(
-                torch.stack(torch._foreach_norm([g.float() for g in g_const_list]))
             )
             if self.cfg.use_ema_floor:
                 self.floor_buf.mul_(self.cfg.ema_decay).add_(
                     task_norm * (1.0 - self.cfg.ema_decay)
                 ).clamp_(min=self.cfg.min_grad_floor)
-            ref_norm = torch.maximum(task_norm, self.floor_buf)
-            clip_scale = torch.clamp(
-                (self.cfg.gamma_ratio * ref_norm) / (const_norm + 1e-8), max=1.0
-            )
-            torch._foreach_mul_(g_const_list, clip_scale)
-            torch._foreach_add_(g_task_list, g_const_list)
+
+            if g_const_list is not None:
+                const_norm = torch.linalg.vector_norm(
+                    torch.stack(torch._foreach_norm([g.float() for g in g_const_list]))
+                )
+                ref_norm = torch.maximum(task_norm, self.floor_buf)
+                clip_scale = torch.clamp(
+                    (self.cfg.gamma_ratio * ref_norm) / (const_norm + 1e-8), max=1.0
+                )
+                torch._foreach_mul_(g_const_list, clip_scale)
+                torch._foreach_add_(g_task_list, g_const_list)
+
             for p, g in zip(self.lora_params, g_task_list):
                 p.grad = g
 
@@ -1367,7 +1691,7 @@ class MizpahHFPeftTrainer:
             self.cfg.lambda_tr,
         )
 
-        # Step 3b: Post-step MIZPAH-JVP projection (SDPBackend.MATH) + gated momentum proj
+        # Step 3b: Post-step feasibility projection (Newton-Dykstra or legacy tangent-JVP)
         (
             did_project,
             mom_alpha,
@@ -1380,9 +1704,9 @@ class MizpahHFPeftTrainer:
             witnesses=witnesses,
         )
 
-        # Step 4: c_post-driven Rockafellar-Wets multiplier updates
-        if self.step_count % self.cfg.al_dual_update_every == 0:
-            with torch.no_grad():
+        # Step 4: c_post-driven Rockafellar-Wets multiplier updates & exact cache update
+        with torch.no_grad():
+            if self.step_count % self.cfg.al_dual_update_every == 0:
                 for witness, c_post in zip(witnesses, c_post_list):
                     witness.lam.copy_(F.relu(witness.lam + witness.rho * c_post))
                     grow = torch.where(
@@ -1391,6 +1715,13 @@ class MizpahHFPeftTrainer:
                         torch.tensor(1.0, device=c_post.device),
                     )
                     witness.rho.mul_(grow).clamp_(max=self.cfg.al_rho_max)
+
+            self._last_post_theta_flat = flatten_tensor_list(
+                [p.detach().float() for p in self.lora_params]
+            )
+            self._last_c_post_by_witness = {
+                id(w): c.detach() for w, c in zip(witnesses, c_post_list)
+            }
 
         return MizpahHFStepReport(
             loss_task=task_loss.detach(),
@@ -1512,6 +1843,7 @@ if __name__ == "__main__":
         grpo_epochs=2,
         lambda_tr=1e-3,
         enable_post_step_jvp=True,
+        projection_mode="newton_dykstra",
         project_adamw_momentum=True,
         momentum_proj_tol=0.05,
         momentum_damping=0.5,
@@ -1553,7 +1885,7 @@ if __name__ == "__main__":
     sft_labels = sft_ids.clone()
     for step_i in range(1, 4):
         rep = trainer.step_sft(sft_ids, sft_mask, sft_labels, [w0])
-        tag = " [JVP-PROJ]" if rep.did_jvp_project else ""
+        tag = " [ND-PROJ]" if rep.did_jvp_project else ""
         print(
             f"[HF SFT  {step_i:02d}{tag}] loss={rep.loss_task.item():.4f} | "
             f"c_prop={float(rep.c_prop[0].item()):+.3e} -> c_post={float(rep.c_post[0].item()):+.3e}"
@@ -1570,7 +1902,7 @@ if __name__ == "__main__":
             rewards.fill_(0.5)  # Tied-reward zero-advantage check
 
         rep = trainer.step_grpo(rollout, rewards, [w0])
-        tag = " [JVP-PROJ]" if rep.did_jvp_project else ""
+        tag = " [ND-PROJ]" if rep.did_jvp_project else ""
         if step_i == 3:
             tag += " [ZERO-ADV]"
         print(
