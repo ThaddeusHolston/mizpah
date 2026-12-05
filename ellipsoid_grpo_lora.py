@@ -1374,9 +1374,9 @@ if __name__ == "__main__":
     print(f"[Unit Test] Warm-vs-cold Fenchel-dual Dykstra l2 diff = {dykstra_diff:.3e}")
 
     # Byte-accurate geometry matching Section 5: d_k = 32, L = 128, |V_k| = 63 (+1 tail = 64)
-    # Tokens {0, 1, 2} are reserved exclusively as task prefixes (payload sampled from [3, 256)).
+    # Disjoint payload bands ([3, 80), [80, 160), [160, 256)) + reserved prefixes {0, 1, 2}
+    # ensure all three stages are Bayes-consistent on a 2-layer frozen-base Transformer.
     VOCAB_SIZE = 256
-    PAYLOAD_LOW = 3
     PROMPT_LEN = 128
     D_K = 32
     model = SharedLoRATransformer(
@@ -1409,12 +1409,16 @@ if __name__ == "__main__":
     )
     trainer = EllipsoidGRPOTrainer(model, cfg)
 
-    # Stage 0 (prefix=0) & Stage 1 (prefix=1): Constrained continual SFT -> wire-format witness
+    # Stage 0 (band [3, 80)) & Stage 1 (band [80, 160)): Constrained continual SFT
+    skill_specs = (
+        (0, 3, 80, 16),
+        (1, 80, 160, 80),
+    )
     witnesses: List[MizpahLoRAWitness] = []
     skill_val_sets: List[Tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, float, float]] = []
-    for skill_idx, target_offset in enumerate((16, 80)):
-        tr_ids = torch.randint(PAYLOAD_LOW, VOCAB_SIZE, (96, PROMPT_LEN), device=device)
-        val_ids = torch.randint(PAYLOAD_LOW, VOCAB_SIZE, (48, PROMPT_LEN), device=device)
+    for skill_idx, band_lo, band_hi, target_offset in skill_specs:
+        tr_ids = torch.randint(band_lo, band_hi, (96, PROMPT_LEN), device=device)
+        val_ids = torch.randint(band_lo, band_hi, (48, PROMPT_LEN), device=device)
         tr_ids[:, 0] = skill_idx
         val_ids[:, 0] = skill_idx
         tr_pos = torch.full((96,), PROMPT_LEN - 1, dtype=torch.long, device=device)
@@ -1452,10 +1456,10 @@ if __name__ == "__main__":
             f"val_ce={val_loss0:.4f}, val_acc={val_acc0 * 100:.1f}%"
         )
 
-    # Stage 2 (prefix=2): Fresh AdamW moments for Ellipsoid-GRPO with post-step MIZPAH-JVP
+    # Stage 2 (band [160, 256), prefix=2): Fresh AdamW moments for Ellipsoid-GRPO
     trainer.snapshot_stage_anchor(reset_optimizer=True)
     B_PROMPTS, GROUP_G, GEN_LEN = 6, 4, 8
-    rl_prompts = torch.randint(PAYLOAD_LOW, VOCAB_SIZE, (B_PROMPTS, 32), device=device)
+    rl_prompts = torch.randint(160, VOCAB_SIZE, (B_PROMPTS, 32), device=device)
     rl_prompts[:, 0] = 2
     target_band_low, target_band_high = 160, 176
 
