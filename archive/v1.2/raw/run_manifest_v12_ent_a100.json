@@ -1,0 +1,22 @@
+{
+  "finished_utc": "2026-12-05T20:39:19Z",
+  "gpu_name": "NVIDIA A100-SXM4-80GB",
+  "gpu_tag": "a100",
+  "git_branch": "v1.1-dev",
+  "git_commit_sha": "07dda8a4db8e189b5d7ac5a00e65ad1d7542861a",
+  "torch_version": "2.14.1+cu130",
+  "cuda_version": "13.0",
+  "gate_seed42_0p01": {
+    "pred_yes": 200,
+    "pred_no": 0,
+    "pred_invalid": 0,
+    "fallback_fired": true,
+    "chosen_beta_ent": 0.03,
+    "reason": "fallback to 0.03 (Maj=200>180 with Inv=0<=10 at 0.01)",
+    "gate_json": "/content/drive/MyDrive/mizpah_results/grpo_v12_ent_gate_s42_0p01_a100.json"
+  },
+  "final_outputs": {
+    "json": "/content/drive/MyDrive/mizpah_results/hf_sft_then_grpo_qwen25_05b_stress_v12_ent_0p03_a100.json",
+    "md": "/content/drive/MyDrive/mizpah_results/hf_sft_then_grpo_qwen25_05b_stress_v12_ent_0p03_a100.md"
+  }
+}
