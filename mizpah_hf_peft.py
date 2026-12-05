@@ -12,9 +12,10 @@ Features:
 3. Legacy tangent-subspace vmap(jvp) projector (projection_mode="tangent_jvp")
    retained with documented tail_ids.index_select under SDPBackend.MATH for A/B
    comparison, plus tangent-basis candidate count and numerical-rank logging.
-4. Reference-free Ellipsoid-GRPO with exact zero-advantage masking on tied groups
-   (r_max == r_min), deterministic dropout-disabled scoring matching rollout mode
-   while keeping autograd enabled, and matched top_p truncation/renormalization.
+4. Reference-free Ellipsoid-GRPO (beta_KL = 0) with exact zero-advantage masking
+   on tied groups (r_max == r_min), deterministic dropout-disabled scoring matching
+   rollout mode while keeping autograd enabled, matched top_p truncation/renormalization,
+   and optional token-level Shannon entropy bonus (-beta_ent * H(pi_theta)).
 5. Exact zero-approximation Step-2 AL fast-path, strict <= 64.0 KB/task MZP3 wire
    serialization, and decoupled stage-anchored trust region (weight_decay=0.0).
 """
@@ -27,7 +28,7 @@ from dataclasses import dataclass, field
 import math
 import struct
 import time
-from typing import Any, Deque, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Deque, Dict, Iterator, List, Optional, Sequence, Tuple, Union
 
 import numpy as np
 import torch
@@ -1024,14 +1025,15 @@ def project_adamw_momentum_after_jvp(
 class HFGRPORolloutBatch:
     """KV-cached rollout bundle for reference-free Ellipsoid-GRPO on HF PeftModels."""
 
-    seq_ids: torch.Tensor          # (B * G, prompt_len + gen_len) int64
-    attention_mask: torch.Tensor   # (B * G, prompt_len + gen_len) int64
-    old_token_logps: torch.Tensor  # (B * G, gen_len) float32
-    completion_mask: torch.Tensor  # (B * G, gen_len) float32
+    seq_ids: torch.Tensor                              # (B * G, prompt_len + gen_len) int64
+    attention_mask: torch.Tensor                       # (B * G, prompt_len + gen_len) int64
+    old_token_logps: torch.Tensor                      # (B * G, gen_len) float32
+    completion_mask: torch.Tensor                      # (B * G, gen_len) float32
     prompt_len: int
     group_size: int
     temperature: float = 1.0
     top_p: float = 1.0
+    token_entropies: Optional[torch.Tensor] = None     # (B * G, gen_len) float32
 
     @property
     def completion_ids(self) -> torch.Tensor:
@@ -1054,6 +1056,12 @@ def _compute_policy_log_probs(
     orig_remove = torch.zeros_like(remove).scatter(-1, sorted_idx, remove)
     filtered_logits = scaled.masked_fill(orig_remove, float("-inf"))
     return F.log_softmax(filtered_logits, dim=-1)
+
+
+def _safe_token_entropy(log_probs: torch.Tensor) -> torch.Tensor:
+    """NaN-safe Shannon entropy H(pi) = -sum_v p_v log p_v (safe when top_p < 1 masks to -inf)."""
+    safe_lp = torch.where(torch.isfinite(log_probs), log_probs, torch.zeros_like(log_probs))
+    return -(log_probs.exp() * safe_lp).sum(dim=-1)
 
 
 def _left_pad_prompts(
@@ -1123,6 +1131,7 @@ def sample_hf_group_rollouts(
     finished = torch.zeros(total_rows, dtype=torch.bool, device=device)
     gen_logps: List[torch.Tensor] = []
     gen_masks: List[torch.Tensor] = []
+    gen_ents: List[torch.Tensor] = []
 
     with _deterministic_probe_mode(model):
         pos_ids = (attn_mask.long().cumsum(dim=-1) - 1).clamp_min(0)
@@ -1151,6 +1160,11 @@ def sample_hf_group_rollouts(
                 log_probs.gather(-1, next_tok).squeeze(-1),
                 torch.zeros(total_rows, dtype=torch.float32, device=device),
             )
+            tok_ent = torch.where(
+                active,
+                _safe_token_entropy(log_probs),
+                torch.zeros(total_rows, dtype=torch.float32, device=device),
+            )
 
             if eos_token_id is not None:
                 next_tok = torch.where(
@@ -1159,6 +1173,7 @@ def sample_hf_group_rollouts(
 
             gen_logps.append(tok_lp)
             gen_masks.append(step_mask)
+            gen_ents.append(tok_ent)
 
             seq = torch.cat([seq, next_tok], dim=1)
             attn_mask = torch.cat([attn_mask, active.long().unsqueeze(-1)], dim=1)
@@ -1188,6 +1203,7 @@ def sample_hf_group_rollouts(
         group_size=group_size,
         temperature=float(temperature),
         top_p=float(top_p),
+        token_entropies=torch.stack(gen_ents, dim=1),
     )
 
 
@@ -1196,7 +1212,8 @@ def compute_hf_grpo_surrogate_loss(
     rollout: HFGRPORolloutBatch,
     rewards: torch.Tensor,
     cfg: "MizpahHFConfig",
-) -> Tuple[torch.Tensor, torch.Tensor]:
+    return_entropy: bool = False,
+) -> Union[Tuple[torch.Tensor, torch.Tensor], Tuple[torch.Tensor, torch.Tensor, float]]:
     """
     Reference-free clipped GRPO loss (beta_KL = 0):
       - Explicitly zeros advantages for tied groups (r_max == r_min) to prevent
@@ -1204,7 +1221,13 @@ def compute_hf_grpo_surrogate_loss(
       - Disables dropout during the gradient-bearing surrogate forward so rollout
         and scoring log-probabilities match under identical weights.
       - Applies the exact same temperature and top_p truncation/renormalization.
+      - When cfg.beta_ent > 0, subtracts beta_ent * mean_seq_entropy (NaN-safe
+        even under top_p < 1); when cfg.beta_ent == 0, the autograd graph is
+        bit-identical to v1.2 (69a2a7c).
     """
+    if cfg.beta_ent < 0.0:
+        raise ValueError(f"beta_ent must be >= 0.0, got {cfg.beta_ent}.")
+
     device = next(probe_module.parameters()).device
     r_2d = rewards.to(device=device, dtype=torch.float32).reshape(-1, rollout.group_size)
     has_contrast = r_2d.max(dim=1, keepdim=True).values > r_2d.min(dim=1, keepdim=True).values
@@ -1248,6 +1271,20 @@ def compute_hf_grpo_surrogate_loss(
 
     seq_lens = comp_mask.sum(dim=-1).clamp_min(1.0)
     loss_grpo = -(masked_obj.sum(dim=-1) / seq_lens).mean()
+
+    mean_ent_val = 0.0
+    if cfg.beta_ent > 0.0:
+        tok_ent = _safe_token_entropy(log_probs)
+        mean_ent = ((tok_ent * comp_mask).sum(dim=-1) / seq_lens).mean()
+        loss_grpo = loss_grpo - float(cfg.beta_ent) * mean_ent
+        mean_ent_val = float(mean_ent.detach().item())
+    elif return_entropy:
+        with torch.no_grad():
+            tok_ent = _safe_token_entropy(log_probs)
+            mean_ent_val = float((((tok_ent * comp_mask).sum(dim=-1) / seq_lens).mean()).item())
+
+    if return_entropy:
+        return loss_grpo, advantages.detach(), mean_ent_val
     return loss_grpo, advantages.detach()
 
 
@@ -1263,6 +1300,7 @@ class MizpahHFConfig:
     clip_eps: float = 0.2
     grpo_epochs: int = 2
     adv_eps: float = 1e-6
+    beta_ent: float = 0.0
     gamma_ratio: float = 1.0
     grad_floor: float = 0.5
     min_grad_floor: float = 1e-2
@@ -1303,6 +1341,7 @@ class MizpahHFStepReport:
     proj_wall_sec: float = 0.0
     feasible_verified: bool = True
     proj_status: str = "feasible_skip"
+    mean_token_entropy: Optional[float] = None
 
 
 class MizpahHFPeftTrainer:
@@ -1319,6 +1358,8 @@ class MizpahHFPeftTrainer:
                 f"Unknown projection_mode={cfg.projection_mode!r}. "
                 "Expected 'newton_dykstra' or 'tangent_jvp'."
             )
+        if cfg.beta_ent < 0.0:
+            raise ValueError(f"beta_ent must be >= 0.0, got {cfg.beta_ent}.")
         self.model = model
         self.cfg = cfg
         self.pad_token_id = pad_token_id
@@ -2293,12 +2334,14 @@ class MizpahHFPeftTrainer:
         total_active_bwd = 0
         total_proj_wall = 0.0
         all_feas = True
+        ent_vals: List[float] = []
         max_alpha = torch.zeros((), dtype=torch.float32, device=self.lora_params[0].device)
         last_rep: Optional[MizpahHFStepReport] = None
         for _ in range(epochs):
-            loss_grpo, _ = compute_hf_grpo_surrogate_loss(
-                self.probe_module, rollout, rewards, self.cfg
+            loss_grpo, _, mean_ent = compute_hf_grpo_surrogate_loss(
+                self.probe_module, rollout, rewards, self.cfg, return_entropy=True
             )
+            ent_vals.append(float(mean_ent))
             last_rep = self.step_from_loss(loss_grpo, witnesses)
             any_jvp = any_jvp or last_rep.did_jvp_project
             total_inner_proj += last_rep.inner_proj_count
@@ -2314,4 +2357,5 @@ class MizpahHFPeftTrainer:
         last_rep.active_witness_backwards = total_active_bwd
         last_rep.proj_wall_sec = total_proj_wall
         last_rep.feasible_verified = all_feas
+        last_rep.mean_token_entropy = sum(ent_vals) / float(len(ent_vals))
         return last_rep

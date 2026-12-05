@@ -1,20 +1,20 @@
 """
 tests/test_newton_dykstra_regression.py — Preflight regression tests for v1.2 projector,
-GRPO objective fixes, exact rational crossing analyzer, and nonfinite rollback recovery.
+GRPO objective fixes, exact rational crossing analyzer, nonfinite rollback recovery,
+and NaN-safe token-level entropy regularization (beta_ent >= 0).
 
 Covers:
-1. Anisotropic linear-residual regression case r(theta) = (theta_1, 10*theta_2), R = 1:
-   1-iter bisection safeguard (radius 1.068433, perp energy 0.181148, frac 0.935950)
-   and 2-iter SQP convergence without bisection (radius 0.997246 < 1.0).
-2. Nearly-opposite feasible 2-constraint half-space QP (rows (1,0) and (-1,0.01),
-   b=(1,1) -> exact d=(-1,-200)) plus infeasible 2-constraint rejection and 3-constraint KKT.
+1. Anisotropic linear-residual regression case r(theta) = (theta_1, 10*theta_2), R = 1.
+2. Nearly-opposite feasible 2-constraint half-space QP, infeasible rejection, and 3-constraint KKT.
 3. Nonfinite proposal rollback AND optimizer-state scrub followed by a clean finite step.
 4. GRPO tied group of G=8 copies of float32 0.1: exact zero advantages & zero gradient
-   (both pure tied batch and mixed tied + contrast batch).
+   when beta_ent=0 (both pure tied batch and mixed tied + contrast batch).
 5. GRPO first-epoch importance ratio closeness to 1.0 with lora_dropout=0.05 under both
    top_p=1.0 and top_p=0.8.
 6. Exact rational crossing & inclusive tolerance boundaries via Fraction(9*C+V, 10*N),
    Fraction("0.55"), Fraction("0.60"), and Fraction("0.03").
+7. GRPO token-level entropy bonus (beta_ent > 0): exact loss shift -beta_ent * H,
+   nonzero recovery gradient on collapsed/tied groups, and NaN safety under top_p < 1.
 """
 
 from __future__ import annotations
@@ -195,7 +195,6 @@ def test_anisotropic_2iter_sqp_converges_without_bisection() -> None:
 
 
 def test_nearly_opposite_and_infeasible_halfspace_qp_solves() -> None:
-    # Feasible nearly-opposite half-spaces: G d <= -b, exact solution d = (-1, -200)
     G = torch.tensor([[1.0, 0.0], [-1.0, 0.01]], dtype=torch.float64)
     b = torch.tensor([1.0, 1.0], dtype=torch.float64)
     alpha, kkt = solve_halfspace_qp(G @ G.T, b)
@@ -209,7 +208,6 @@ def test_nearly_opposite_and_infeasible_halfspace_qp_solves() -> None:
     assert float(d[0].item()) == pytest.approx(-1.0, abs=1e-9)
     assert float(d[1].item()) == pytest.approx(-200.0, abs=1e-7)
 
-    # Strictly infeasible pair: x <= -1 and -x <= -1
     G_bad = torch.tensor([[1.0, 0.0], [-1.0, 0.0]], dtype=torch.float64)
     _, kkt_bad = solve_halfspace_qp(G_bad @ G_bad.T, b)
     assert kkt_bad["qp_converged"] is False
@@ -241,14 +239,12 @@ def test_nan_proposal_rollback_and_next_step_optimizer_recovery() -> None:
     trainer = MizpahHFPeftTrainer(model, cfg, pad_token_id=None)
     witness = _make_unit_radius_witness()
 
-    # 1. Populate valid AdamW state via one normal step
     loss0 = (model.model.theta - torch.tensor([0.3, 0.03])).square().sum()
     rep0 = trainer.step_from_loss(loss0, [witness])
     assert rep0.feasible_verified is True
 
     theta_safe = model.model.theta.detach().clone()
 
-    # 2. Inject NaN into BOTH live parameter and AdamW exp_avg moment -> must rollback & scrub
     with torch.no_grad():
         model.model.theta[0] = float("nan")
         trainer.optimizer.state[model.model.theta]["exp_avg"].fill_(float("nan"))
@@ -267,14 +263,12 @@ def test_nan_proposal_rollback_and_next_step_optimizer_recovery() -> None:
     assert torch.allclose(model.model.theta, theta_safe)
     assert float(c_post[0].item()) <= cfg.jvp_trigger_tol
 
-    # 3. Take a subsequent NaN-loss step_from_loss -> must skip optimizer.step() cleanly
     nan_loss = model.model.theta.sum() * float("nan")
     rep_nan = trainer.step_from_loss(nan_loss, [witness])
     assert rep_nan.proj_status == "nonfinite_grad_rollback"
     assert rep_nan.feasible_verified is True
     assert torch.allclose(model.model.theta, theta_safe)
 
-    # 4. Take ONE MORE finite-gradient step -> proves optimizer recovery (not just param restore)
     loss_next = (model.model.theta - torch.tensor([0.4, 0.04])).square().sum()
     rep_next = trainer.step_from_loss(loss_next, [witness])
     assert rep_next.feasible_verified is True
@@ -287,13 +281,12 @@ def test_nan_proposal_rollback_and_next_step_optimizer_recovery() -> None:
 
 def test_grpo_tied_group_g8_0p1_zero_advantage_and_zero_grad() -> None:
     model = _build_tiny_peft_llama(seed=7, lora_dropout=0.05)
-    cfg = MizpahHFConfig(lr=1e-3, grpo_epochs=1)
+    cfg = MizpahHFConfig(lr=1e-3, grpo_epochs=1, beta_ent=0.0)
     trainer = MizpahHFPeftTrainer(model, cfg, pad_token_id=0)
 
     prompts = torch.randint(3, 64, (4, 8))
     rollout = trainer.sample_rollouts(prompts, gen_len=3, group_size=8, temperature=1.0)
 
-    # Pure tied batch: 4 groups of 8 identical float32 0.1 rewards
     tied_rewards = torch.full((4, 8), 0.1, dtype=torch.float32)
     trainer.optimizer.zero_grad(set_to_none=False)
     loss_tied, adv_tied = compute_hf_grpo_surrogate_loss(
@@ -307,7 +300,6 @@ def test_grpo_tied_group_g8_0p1_zero_advantage_and_zero_grad() -> None:
     assert float(loss_tied.item()) == 0.0
     assert grad_norm_tied == 0.0
 
-    # Mixed batch: groups 0..2 tied at 0.1, group 3 has genuine contrast
     mixed_rewards = tied_rewards.clone()
     mixed_rewards[3, :4] = 1.0
     trainer.optimizer.zero_grad(set_to_none=False)
@@ -327,15 +319,16 @@ def test_grpo_tied_group_g8_0p1_zero_advantage_and_zero_grad() -> None:
 @pytest.mark.parametrize("top_p", [1.0, 0.8])
 def test_grpo_first_epoch_ratio_matches_rollout_under_dropout(top_p: float) -> None:
     model = _build_tiny_peft_llama(seed=11, lora_dropout=0.05)
-    cfg = MizpahHFConfig(lr=1e-3, grpo_epochs=1)
+    cfg = MizpahHFConfig(lr=1e-3, grpo_epochs=1, beta_ent=0.0)
     trainer = MizpahHFPeftTrainer(model, cfg, pad_token_id=0)
 
-    # Put model explicitly in train() mode (enabling lora_dropout=0.05) before scoring
     model.train()
     prompts = torch.randint(3, 64, (2, 10))
     rollout = trainer.sample_rollouts(
         prompts, gen_len=4, group_size=4, eos_token_id=2, temperature=1.1, top_p=top_p
     )
+    assert rollout.token_entropies is not None
+    assert bool(torch.isfinite(rollout.token_entropies).all().item())
 
     in_ids = rollout.seq_ids[:, :-1]
     in_mask = rollout.attention_mask[:, :-1]
@@ -357,12 +350,60 @@ def test_grpo_first_epoch_ratio_matches_rollout_under_dropout(top_p: float) -> N
     assert max_lp_diff < 1e-4
     assert max_ratio_err < 1e-4
 
-    # Verify real step_grpo entry point keeps autograd active and updates weights
     rewards = torch.tensor([[1.0, 0.1, 0.0, 1.0], [0.0, 1.0, 0.1, 0.0]], dtype=torch.float32)
     before = [p.detach().clone() for p in trainer.lora_params]
     rep = trainer.step_grpo(rollout, rewards, witnesses=[])
     assert bool(torch.isfinite(rep.loss_task).item())
+    assert rep.mean_token_entropy is not None and rep.mean_token_entropy > 0.0
     assert any(not torch.equal(a, b) for a, b in zip(before, trainer.lora_params))
+
+
+@pytest.mark.parametrize("top_p", [1.0, 0.8])
+def test_grpo_beta_ent_exact_shift_and_nan_safe_under_top_p(top_p: float) -> None:
+    model = _build_tiny_peft_llama(seed=19, lora_dropout=0.05)
+    cfg_zero = MizpahHFConfig(lr=1e-3, grpo_epochs=1, beta_ent=0.0)
+    cfg_ent = MizpahHFConfig(lr=1e-3, grpo_epochs=1, beta_ent=0.01)
+    trainer = MizpahHFPeftTrainer(model, cfg_ent, pad_token_id=0)
+
+    prompts = torch.randint(3, 64, (2, 8))
+    rollout = trainer.sample_rollouts(
+        prompts, gen_len=3, group_size=4, eos_token_id=2, temperature=1.0, top_p=top_p
+    )
+    rewards = torch.tensor([[1.0, 0.1, 0.0, 1.0], [0.1, 0.1, 0.1, 0.1]], dtype=torch.float32)
+
+    loss0, adv0, ent0 = compute_hf_grpo_surrogate_loss(
+        trainer.probe_module, rollout, rewards, cfg_zero, return_entropy=True
+    )
+    trainer.optimizer.zero_grad(set_to_none=False)
+    loss_e, adv_e, ent_e = compute_hf_grpo_surrogate_loss(
+        trainer.probe_module, rollout, rewards, cfg_ent, return_entropy=True
+    )
+    loss_e.backward()
+
+    assert torch.equal(adv0, adv_e)
+    assert ent0 == pytest.approx(ent_e, abs=1e-6)
+    assert ent_e > 0.0 and math.isfinite(ent_e)
+    assert float(loss_e.item()) == pytest.approx(
+        float(loss0.item()) - 0.01 * ent_e, abs=1e-6
+    )
+    assert all(
+        p.grad is not None and bool(torch.isfinite(p.grad).all().item())
+        for p in trainer.lora_params
+    )
+
+    # On a completely tied (collapsed) batch, beta_ent > 0 still yields a finite recovery gradient
+    tied_rewards = torch.full((2, 4), 0.1, dtype=torch.float32)
+    trainer.optimizer.zero_grad(set_to_none=False)
+    loss_tied_e, adv_tied_e, ent_tied = compute_hf_grpo_surrogate_loss(
+        trainer.probe_module, rollout, tied_rewards, cfg_ent, return_entropy=True
+    )
+    loss_tied_e.backward()
+    grad_norm = math.sqrt(
+        sum(float(p.grad.detach().double().square().sum().item()) for p in trainer.lora_params if p.grad is not None)
+    )
+    assert bool((adv_tied_e == 0.0).all().item())
+    assert float(loss_tied_e.item()) == pytest.approx(-0.01 * ent_tied, abs=1e-6)
+    assert grad_norm > 0.0 and math.isfinite(grad_norm)
 
 
 def test_exact_fraction_crossings_and_inclusive_gap_boundary() -> None:
@@ -379,14 +420,10 @@ def test_exact_fraction_crossings_and_inclusive_gap_boundary() -> None:
             "avg_tail_comp_delta": 0.0,
         }
 
-    # Verify Python float pitfall is bypassed by exact Fraction("0.55") and Fraction("0.03")
     assert exact_boolq_reward_fraction(100, 200, 200) == Fraction(1100, 2000)
     assert exact_boolq_reward_fraction(100, 200, 200) >= Fraction("0.55")
     assert Fraction(60, 2000) <= Fraction("0.03")
 
-    # Seed 1: exact 0.55 boundary (1100/2000) vs exact +0.03 gap boundary (1160/2000 = C=107, V=197)
-    # Seed 2: exact 0.55 boundary (1100/2000) vs +0.0305 gap (1161/2000 = C=107, V=198 -> outside tol)
-    # Seed 3: 1199/2000 (C=111, V=200 < 0.60) vs 1200/2000 (C=112, V=192 == 0.60)
     unc_by_seed = {
         1: {"baseline_step0": _ckpt(0, 0, 0), "checkpoints": [_ckpt(10, 100, 200, ce=1.0)]},
         2: {"baseline_step0": _ckpt(0, 0, 0), "checkpoints": [_ckpt(10, 100, 200, ce=1.0)]},
