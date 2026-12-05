@@ -6,7 +6,8 @@ Features:
    hidden states (and (B*G, gen_len, D) completion states in GRPO) before projecting
    through lm_head, avoiding full-sequence full-vocab materialization.
 2. Exact P_perp row mean-centering in open-vocabulary logit compression and vmap(jvp),
-   removing the zero-curvature softmax shift gauge mode while preserving beta_CE = 0.5.
+   removing the zero-curvature softmax shift gauge mode while preserving beta_CE = 0.5,
+   with minimal target-only verbalizer calibration (max_verbalizer=None) by default.
 3. Exception-safe dropout toggling around probe and rollout passes for deterministic
    c_k(theta) and exact importance-sampling ratios even when lora_dropout > 0.
 4. Strict <= 64.0 KB/task binary wire-format witnesses (MZP3) with probe-space
@@ -420,13 +421,18 @@ def calibrate_hf_peft_witness(
     task_name: str,
     pad_token_id: Optional[int] = None,
     d_k: int = 32,
-    max_verbalizer: int = 63,
+    max_verbalizer: Optional[int] = None,
     eps_k: float = 0.02,
     rho_init: float = 10.0,
     eps_mv: float = 1e-2,
     batch_size: int = 32,
 ) -> MizpahHFWitness:
-    """Calibrates a <= 64 KB/task witness via batched pre-lm_head hidden-state slicing."""
+    """
+    Calibrates a <= 64 KB/task witness via batched pre-lm_head hidden-state slicing.
+
+    When `max_verbalizer` is None (default) or <= 0, uses strictly the exact unique
+    target verbalizer token IDs present in `val_targets` (zero filler tokens).
+    """
     backbone, lm_head, vocab_size = resolve_hf_backbone_and_head(model)
     probe_mod = _PreHeadProbeModule(backbone, lm_head)
     device = next(model.parameters()).device
@@ -449,15 +455,19 @@ def calibrate_hf_peft_witness(
         n_val = val_ids.size(0)
         val_targets_dev = val_targets.to(device=device, dtype=torch.long)
         uniq_targets = torch.unique(val_targets_dev)
-        if uniq_targets.numel() > max_verbalizer:
-            raise ValueError("Validation target token count exceeds max_verbalizer budget.")
-        if uniq_targets.numel() < max_verbalizer:
-            mean_probs = F.softmax(val_logits, dim=-1).mean(dim=0)
-            mean_probs[uniq_targets] = -1.0
-            extra = torch.topk(mean_probs, k=max_verbalizer - uniq_targets.numel()).indices
-            verbalizer_ids = torch.cat([uniq_targets, extra]).sort().values.to(torch.int32)
-        else:
+
+        if max_verbalizer is None or max_verbalizer <= 0:
             verbalizer_ids = uniq_targets.sort().values.to(torch.int32)
+        else:
+            if uniq_targets.numel() > max_verbalizer:
+                raise ValueError("Validation target token count exceeds max_verbalizer budget.")
+            if uniq_targets.numel() < max_verbalizer:
+                mean_probs = F.softmax(val_logits, dim=-1).mean(dim=0)
+                mean_probs[uniq_targets] = -1.0
+                extra = torch.topk(mean_probs, k=max_verbalizer - uniq_targets.numel()).indices
+                verbalizer_ids = torch.cat([uniq_targets, extra]).sort().values.to(torch.int32)
+            else:
+                verbalizer_ids = uniq_targets.sort().values.to(torch.int32)
 
         tail_ids = get_tail_indices(vocab_size, verbalizer_ids)
         local_y = torch.searchsorted(verbalizer_ids.long(), val_targets_dev)

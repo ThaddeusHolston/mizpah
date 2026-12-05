@@ -3,7 +3,7 @@ bench_hf_paper.py — Multi-Seed Continual LLM Benchmark for MIZPAH-NL-LORA (v1.
 
 Evaluates 4 continual LoRA methods across 3 real HuggingFace benchmarks
 (SST-2 -> AG News -> BoolQ) with a shared "Answer:" readout cue across multiple seeds:
-  1. MIZPAH-NL-LORA (<= 64 KB/task wire-audited witnesses + SDPBackend.MATH JVP)
+  1. MIZPAH-NL-LORA (<= 64 KB/task wire-audited witnesses + P_perp + SDPBackend.MATH JVP)
   2. SEQ-LoRA       (unconstrained sequential LoRA)
   3. O-LoRA         (merged per-task adapters + orthogonal A_i subspace regularization)
   4. ER-IsoByte     (stratified experience replay strictly capped to MIZPAH's byte footprint)
@@ -13,7 +13,7 @@ Exports per-seed trajectories and mean +/- std tables to JSON and Markdown.
 Usage (T4/A100 GPU recommended for full 3-seed paper table):
     python bench_hf_paper.py
     python bench_hf_paper.py --seeds 42 43 44 --steps 30 --n-train 500 --n-test 200
-    python bench_hf_paper.py --model Qwen/Qwen2.5-0.5B --steps 30 --eps-k 0.20
+    python bench_hf_paper.py --model Qwen/Qwen2.5-0.5B --steps 30 --eps-k 0.50
 """
 
 from __future__ import annotations
@@ -435,7 +435,7 @@ def run_mizpah_or_seq(
         trainer.snapshot_stage_anchor(reset_optimizer=True)
         jvp_hits = 0
 
-        for step_idx, perm in enumerate(batch_schedule[stage_idx], start=1):
+        for perm in batch_schedule[stage_idx]:
             b_ids = task.train.input_ids[perm].to(device)
             b_mask = task.train.attention_mask[perm].to(device)
             b_lbl = task.train.labels[perm].to(device)
@@ -463,7 +463,8 @@ def run_mizpah_or_seq(
             witnesses.append(w)
             bytes_per_task.append(len(raw))
             print(
-                f"  [Sealed {w.task_name} | seed={seed}] wire={len(raw):,} B "
+                f"  [Sealed {w.task_name} | seed={seed}] V_k={w.verbalizer_ids.numel()} | "
+                f"R_k={float(w.R_k.item()):.3f} | wire={len(raw):,} B "
                 f"({len(raw)/1024:.2f} KB <= 64.00 KB) | val_maxvol={w.maxvol_bound:.3f}",
                 flush=True,
             )
@@ -766,13 +767,14 @@ def aggregate_and_render_markdown(
 ) -> Tuple[Dict[str, Any], str]:
     arm_order = ["SEQ-LoRA", "O-LoRA", "ER-IsoByte", "MIZPAH-NL-LORA"]
     summary_rows: Dict[str, Any] = {}
+    v_k_label = "minimal" if args.max_verbalizer is None else str(args.max_verbalizer)
 
     lines = [
         f"# Continual LLM Benchmark ({args.model})",
         "",
         f"- **Tasks:** `sst2` -> `ag_news` -> `boolq` (shared `Answer:` cue)",
         f"- **Seeds:** {args.seeds} | **Steps/Task:** {args.steps} | **Batch Size:** {args.batch_size} | **LR:** {args.lr}",
-        f"- **MIZPAH Config:** `d_k={args.d_k}`, `V_k={args.max_verbalizer}`, `eps_k={args.eps_k}`, `r_tan={args.tangent_rank}`, `max_jvp_iters={args.max_jvp_iters}`",
+        f"- **MIZPAH Config:** `d_k={args.d_k}`, `V_k={v_k_label}`, `eps_k={args.eps_k}`, `r_tan={args.tangent_rank}`, `max_jvp_iters={args.max_jvp_iters}`",
         "",
         "| Method | SST-2 Acc | AG News Acc | BoolQ Acc | Avg Acc | Avg Forget | Avg CE Delta | Avg Verb NLL Delta | Memory / Task |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
@@ -831,10 +833,15 @@ def main() -> None:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--lora-rank", type=int, default=8)
     parser.add_argument("--d-k", type=int, default=8 if is_cpu else 16)
-    parser.add_argument("--max-verbalizer", type=int, default=8)
+    parser.add_argument(
+        "--max-verbalizer",
+        type=int,
+        default=None,
+        help="Compressed verbalizer slots; omit (None) for exact task targets only",
+    )
     parser.add_argument("--tangent-rank", type=int, default=8 if is_cpu else 12)
     parser.add_argument("--max-jvp-iters", type=int, default=1 if is_cpu else 2)
-    parser.add_argument("--eps-k", type=float, default=0.20)
+    parser.add_argument("--eps-k", type=float, default=0.50)
     parser.add_argument("--al-rho", type=float, default=10.0)
     parser.add_argument("--olora-lambda1", type=float, default=0.5)
     parser.add_argument("--olora-lambda2", type=float, default=0.0)
@@ -843,10 +850,11 @@ def main() -> None:
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    v_k_label = "minimal" if args.max_verbalizer is None else str(args.max_verbalizer)
     print(
         f"Device={device} | Model={args.model} | Seeds={args.seeds} | "
         f"steps={args.steps} | bsz={args.batch_size} | max_len={args.max_len} | "
-        f"lr={args.lr} | d_k={args.d_k} | V_k={args.max_verbalizer} | "
+        f"lr={args.lr} | d_k={args.d_k} | V_k={v_k_label} | "
         f"r_tan={args.tangent_rank} | eps_k={args.eps_k}",
         flush=True,
     )
