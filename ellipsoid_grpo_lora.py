@@ -6,10 +6,11 @@ Combines:
    the wire via to_bytes / from_bytes), storing probe-space Fenchel duals (xi_dual,
    mu_dual) at ~36.36 KB/task independent of model parameter count.
 2. Pre-step sequential O(1)-VRAM Rockafellar-Wets Augmented Lagrangian + clamped
-   Dual-Gradient Ratio Clipping under AdamW (weight_decay=0.0; stage-anchored trust
-   region replaces zero-centered decay).
+   Dual-Gradient Ratio Clipping under AdamW (weight_decay=0.0) paired with decoupled,
+   stage-anchored trust-region decay applied directly to parameters.
 3. Post-step tangent-space MIZPAH-JVP projection via vectorized torch.func.vmap + jvp
-   and warm-started Boyle-Dykstra sweeps to snap AdamW moment excursions back to c_k <= 0.
+   and warm-started Boyle-Dykstra sweeps, followed by step-space half-space projection
+   of AdamW's exp_avg and c_post-driven Rockafellar-Wets dual updates.
 """
 
 from __future__ import annotations
@@ -779,14 +780,84 @@ def build_active_tangent_basis(
 
 
 # ---------------------------------------------------------------------------
-# 5. Reference-Free Ellipsoid-GRPO / SFT Trainer with Post-Step MIZPAH-JVP
+# 5. Decoupled Anchored Trust Region & Step-Space AdamW Momentum Projection
+# ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def apply_anchored_trust_region(
+    lora_params: Sequence[nn.Parameter],
+    anchor_params: Sequence[torch.Tensor],
+    lr: float,
+    lambda_tr: float,
+) -> None:
+    """Decoupled AdamW-style decay centered at stage_anchor rather than 0."""
+    if lambda_tr <= 0.0:
+        return
+    step_scale = lr * lambda_tr
+    for p, p_anc in zip(lora_params, anchor_params):
+        p.add_(p_anc - p, alpha=step_scale)
+
+
+@torch.no_grad()
+def project_adamw_momentum_after_jvp(
+    optimizer: torch.optim.Optimizer,
+    lora_params: Sequence[nn.Parameter],
+    p_prop_snapshot: Sequence[torch.Tensor],
+    damping: float = 1.0,
+) -> torch.Tensor:
+    """
+    Removes the outward-pointing component of AdamW's preconditioned step direction
+    u = -m / s_hat along the JVP-rejected displacement delta_rej = p_prop - p_post.
+    Branchless on-device math guarantees <d_next, delta_rej> <= 0 without host sync.
+    """
+    device = lora_params[0].device
+    group = optimizer.param_groups[0]
+    beta2 = float(group["betas"][1])
+    eps = float(group["eps"])
+
+    dot_u_rej = torch.zeros((), dtype=torch.float32, device=device)
+    rej_norm_sq = torch.zeros((), dtype=torch.float32, device=device)
+    cache: List[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = []
+
+    for p, p_prop in zip(lora_params, p_prop_snapshot):
+        state = optimizer.state.get(p, {})
+        if "exp_avg" not in state:
+            continue
+        m = state["exp_avg"]
+        v = state["exp_avg_sq"]
+        step = state["step"]
+        step_val = float(step.item()) if torch.is_tensor(step) else float(step)
+        bc2 = 1.0 - (beta2 ** max(step_val, 1.0))
+
+        s_hat = (v / bc2).sqrt().add_(eps)
+        u = -m / s_hat
+        delta_rej = p_prop - p
+
+        dot_u_rej = dot_u_rej + (u * delta_rej).sum()
+        rej_norm_sq = rej_norm_sq + delta_rej.square().sum()
+        cache.append((m, s_hat, delta_rej))
+
+    if not cache:
+        return torch.zeros((), dtype=torch.float32, device=device)
+
+    raw_alpha = damping * F.relu(dot_u_rej) / (rej_norm_sq + 1e-12)
+    alpha = torch.where(rej_norm_sq > 1e-16, raw_alpha, torch.zeros_like(raw_alpha))
+    for m, s_hat, delta_rej in cache:
+        m.add_((s_hat * delta_rej) * alpha)
+
+    return alpha
+
+
+# ---------------------------------------------------------------------------
+# 6. Reference-Free Ellipsoid-GRPO / SFT Trainer with Post-Step MIZPAH-JVP
 # ---------------------------------------------------------------------------
 
 
 @dataclass
 class EllipsoidGRPOConfig:
     lr: float = 4e-3
-    weight_decay: float = 0.0         # Keep 0.0 so AdamW does not decay out of past ellipsoids
+    weight_decay: float = 0.0         # Keep 0.0; decoupled anchored trust region replaces it
     clip_eps: float = 0.2
     grpo_epochs: int = 2              # Multi-epoch updates so PPO clipping actively fires
     adv_eps: float = 1e-6
@@ -795,11 +866,13 @@ class EllipsoidGRPOConfig:
     min_grad_floor: float = 1e-2      # Lower clamp for EMA floor stability
     use_ema_floor: bool = True        # Adaptive EMA floor for AdamW scale changes
     ema_decay: float = 0.95
-    lambda_tr: float = 1e-3           # Stage-anchored LoRA trust region (replaces weight decay)
+    lambda_tr: float = 1e-3           # Decoupled stage-anchored trust-region coefficient
     al_dual_update_every: int = 4     # Outer Rockafellar-Wets multiplier cadence
-    al_rho_growth: float = 1.05       # Mild penalty growth when c_prop > 0
-    al_rho_max: float = 500.0         # Upper cap preventing AdamW gradient explosion
+    al_rho_growth: float = 1.05       # Mild penalty growth when c_post > jvp_trigger_tol
+    al_rho_max: float = 500.0         # Upper cap preventing gradient explosion
     enable_post_step_jvp: bool = True # Post-step tangent-space AdamW moment check
+    project_adamw_momentum: bool = True  # Step-space half-space projection of exp_avg
+    momentum_damping: float = 1.0     # 1.0 = exact outward cancellation; >1.0 = reflection
     jvp_trigger_tol: float = 1e-4     # Project whenever max_k c_k(theta_prop) > tol
     jvp_zero_sync_mode: bool = False  # If True, skips outer .item() gate on jvp_every cadence
     jvp_every: int = 1                # Cadence when jvp_zero_sync_mode=True
@@ -812,6 +885,7 @@ class EllipsoidGRPOConfig:
 class EllipsoidStepReport:
     loss_task: torch.Tensor
     did_jvp_project: bool
+    mom_proj_alpha: torch.Tensor      # Step-space AdamW exp_avg projection multiplier
     c_prop: List[torch.Tensor]        # Post-AdamW, pre-JVP boundary slack c_k(theta_prop)
     c_post: List[torch.Tensor]        # Final boundary slack c_k(theta_post)
     q_hat_post: List[torch.Tensor]    # Final quadratic surrogate q_hat_k(theta_post)
@@ -866,8 +940,9 @@ def evaluate_ellipsoid_constraint(
 
 class EllipsoidGRPOTrainer:
     """
-    Combines pre-step Rockafellar-Wets + Dual-Gradient Ratio Clipping with a
-    post-step tangent-space MIZPAH-JVP projector to bound AdamW moment rotation.
+    Combines pre-step Rockafellar-Wets + Dual-Gradient Ratio Clipping, decoupled
+    stage-anchored trust region, post-step MIZPAH-JVP projection, and step-space
+    AdamW momentum projection.
     """
 
     def __init__(self, model: SharedLoRATransformer, cfg: EllipsoidGRPOConfig) -> None:
@@ -893,10 +968,18 @@ class EllipsoidGRPOTrainer:
         self.floor_buf = torch.tensor(cfg.grad_floor, dtype=torch.float32, device=device)
         self.step_count: int = 0
 
-    def snapshot_stage_anchor(self) -> None:
+    def snapshot_stage_anchor(self, reset_optimizer: bool = True) -> None:
+        """Locks the current LoRA weights as the stage trust-region anchor.
+
+        Clearing AdamW state on stage transitions prevents stale high-magnitude SFT
+        second moments (exp_avg_sq) from crushing sparse GRPO policy gradients.
+        """
         for anchor_p, p in zip(self.stage_anchor, self.lora_params):
             anchor_p.copy_(p.detach())
         self.step_history.clear()
+        if reset_optimizer:
+            self.optimizer.state.clear()
+            self.floor_buf.fill_(self.cfg.grad_floor)
 
     def _compute_witness_boundary_grads(
         self, witnesses: Sequence[MizpahLoRAWitness]
@@ -920,18 +1003,21 @@ class EllipsoidGRPOTrainer:
         theta_old_flat: torch.Tensor,
         g_task_flat: torch.Tensor,
         witnesses: Sequence[MizpahLoRAWitness],
-    ) -> Tuple[bool, List[torch.Tensor], List[torch.Tensor], List[torch.Tensor]]:
+    ) -> Tuple[bool, torch.Tensor, List[torch.Tensor], List[torch.Tensor], List[torch.Tensor]]:
         """
-        Inspects post-AdamW theta_prop and projects violating steps back onto
-        cap_k E_k^tan via vmap+jvp and warm-started Dykstra.
+        Inspects post-AdamW theta_prop, projects violating steps back onto cap_k E_k^tan,
+        and removes outward AdamW exp_avg momentum in preconditioned step space.
         """
+        device = theta_old_flat.device
+        zero_alpha = torch.zeros((), dtype=torch.float32, device=device)
+
         with torch.no_grad():
             prop_pairs = [evaluate_ellipsoid_constraint(self.model, w) for w in witnesses]
         c_prop_list = [c.detach() for c, _ in prop_pairs]
         q_prop_list = [q.detach() for _, q in prop_pairs]
 
         if not self.cfg.enable_post_step_jvp:
-            return False, c_prop_list, c_prop_list, q_prop_list
+            return False, zero_alpha, c_prop_list, c_prop_list, q_prop_list
 
         if self.cfg.jvp_zero_sync_mode:
             should_run = (self.step_count % self.cfg.jvp_every) == 0
@@ -940,10 +1026,11 @@ class EllipsoidGRPOTrainer:
             should_run = max_viol > self.cfg.jvp_trigger_tol
 
         if not should_run:
-            return False, c_prop_list, c_prop_list, q_prop_list
+            return False, zero_alpha, c_prop_list, c_prop_list, q_prop_list
 
         with torch.no_grad():
-            theta_prop_flat = flatten_tensor_list([p.detach() for p in self.lora_params])
+            p_prop_snapshot = [p.detach().clone() for p in self.lora_params]
+            theta_prop_flat = flatten_tensor_list(p_prop_snapshot)
         anchor_flat = flatten_tensor_list(self.stage_anchor)
         theta_base_flat = theta_old_flat
         c_post_list = c_prop_list
@@ -962,7 +1049,6 @@ class EllipsoidGRPOTrainer:
                     *list(self.step_history),
                 ]
             else:
-                # Feasibility-restoration Gauss-Newton pass from theta_proj_0 (c_prop = 0)
                 candidates = [
                     *boundary_grads,
                     theta_prop_flat - theta_base_flat,
@@ -1025,7 +1111,16 @@ class EllipsoidGRPOTrainer:
             final_flat = flatten_tensor_list([p.detach() for p in self.lora_params])
             self.step_history.append(final_flat - theta_old_flat)
 
-        return True, c_prop_list, c_post_list, q_post_list
+        mom_alpha = zero_alpha
+        if self.cfg.project_adamw_momentum:
+            mom_alpha = project_adamw_momentum_after_jvp(
+                optimizer=self.optimizer,
+                lora_params=self.lora_params,
+                p_prop_snapshot=p_prop_snapshot,
+                damping=self.cfg.momentum_damping,
+            )
+
+        return True, mom_alpha, c_prop_list, c_post_list, q_post_list
 
     def _run_constrained_step(
         self,
@@ -1033,6 +1128,9 @@ class EllipsoidGRPOTrainer:
         witnesses: Sequence[MizpahLoRAWitness],
     ) -> EllipsoidStepReport:
         self.step_count += 1
+        device = self.lora_params[0].device
+        zero_alpha = torch.zeros((), dtype=torch.float32, device=device)
+
         with torch.no_grad():
             theta_old_flat = flatten_tensor_list([p.detach() for p in self.lora_params])
 
@@ -1041,7 +1139,13 @@ class EllipsoidGRPOTrainer:
 
         if not witnesses:
             self.optimizer.step()
-            return EllipsoidStepReport(task_loss.detach(), False, [], [], [])
+            apply_anchored_trust_region(
+                self.lora_params,
+                self.stage_anchor,
+                float(self.optimizer.param_groups[0]["lr"]),
+                self.cfg.lambda_tr,
+            )
+            return EllipsoidStepReport(task_loss.detach(), False, zero_alpha, [], [], [])
 
         g_task_list = [p.grad.detach().clone() for p in self.lora_params]
         g_task_flat = flatten_tensor_list(g_task_list)
@@ -1055,12 +1159,7 @@ class EllipsoidGRPOTrainer:
             loss_al_k = (0.5 / witness.rho) * (shifted.square() - witness.lam.square())
             loss_al_k.backward()
 
-        if self.cfg.lambda_tr > 0.0:
-            with torch.no_grad():
-                for p, p_anc in zip(self.lora_params, self.stage_anchor):
-                    p.grad.add_(p.detach() - p_anc, alpha=self.cfg.lambda_tr)
-
-        # Step 3: Branchless Dual-Gradient Ratio Clipping + AdamW step
+        # Step 3: Branchless Dual-Gradient Ratio Clipping + AdamW step (weight_decay=0.0)
         with torch.no_grad():
             task_norm = torch.linalg.vector_norm(g_task_flat)
             const_norm = torch.sqrt(
@@ -1080,28 +1179,43 @@ class EllipsoidGRPOTrainer:
 
         self.optimizer.step()
 
-        # Step 3b: Post-step MIZPAH-JVP tangent-space projection check for AdamW rotation
-        did_project, c_prop_list, c_post_list, q_post_list = self._post_step_jvp_project(
+        # Step 3a: Decoupled stage-anchored trust region (immune to clip_scale & AdamW rescaling)
+        apply_anchored_trust_region(
+            self.lora_params,
+            self.stage_anchor,
+            float(self.optimizer.param_groups[0]["lr"]),
+            self.cfg.lambda_tr,
+        )
+
+        # Step 3b: Post-step MIZPAH-JVP projection + step-space AdamW momentum projection
+        (
+            did_project,
+            mom_alpha,
+            c_prop_list,
+            c_post_list,
+            q_post_list,
+        ) = self._post_step_jvp_project(
             theta_old_flat=theta_old_flat,
             g_task_flat=g_task_flat,
             witnesses=witnesses,
         )
 
-        # Step 4: Update Rockafellar-Wets multipliers from c_prop so AdamW moments adapt
+        # Step 4: Update Rockafellar-Wets multipliers strictly on c_post (no primal-dual windup)
         if self.step_count % self.cfg.al_dual_update_every == 0:
             with torch.no_grad():
-                for witness, c_prop in zip(witnesses, c_prop_list):
-                    witness.lam.copy_(F.relu(witness.lam + witness.rho * c_prop))
+                for witness, c_post in zip(witnesses, c_post_list):
+                    witness.lam.copy_(F.relu(witness.lam + witness.rho * c_post))
                     grow = torch.where(
-                        c_prop > 0.0,
-                        torch.tensor(self.cfg.al_rho_growth, device=c_prop.device),
-                        torch.tensor(1.0, device=c_prop.device),
+                        c_post > self.cfg.jvp_trigger_tol,
+                        torch.tensor(self.cfg.al_rho_growth, device=c_post.device),
+                        torch.tensor(1.0, device=c_post.device),
                     )
                     witness.rho.mul_(grow).clamp_(max=self.cfg.al_rho_max)
 
         return EllipsoidStepReport(
             loss_task=task_loss.detach(),
             did_jvp_project=did_project,
+            mom_proj_alpha=mom_alpha,
             c_prop=c_prop_list,
             c_post=c_post_list,
             q_hat_post=q_post_list,
@@ -1144,8 +1258,26 @@ class EllipsoidGRPOTrainer:
 
 
 # ---------------------------------------------------------------------------
-# 6. Deterministic Unit Verification & End-to-End Stress Test
+# 7. Deterministic Unit Verification & End-to-End Stress Test
 # ---------------------------------------------------------------------------
+
+
+@torch.no_grad()
+def eval_skill_val_metrics(
+    model: SharedLoRATransformer,
+    val_ids: torch.Tensor,
+    val_pos: torch.Tensor,
+    val_targets: torch.Tensor,
+) -> Tuple[float, float]:
+    """Returns (cross_entropy_loss, top1_accuracy) on a skill's validation set."""
+    was_training = model.training
+    model.eval()
+    _, logits = model.forward_features_and_target_logits(val_ids, val_pos)
+    loss = float(F.cross_entropy(logits, val_targets).item())
+    acc = float((logits.argmax(dim=-1) == val_targets).float().mean().item())
+    if was_training:
+        model.train()
+    return loss, acc
 
 
 @torch.no_grad()
@@ -1258,6 +1390,8 @@ if __name__ == "__main__":
         use_ema_floor=True,
         lambda_tr=1e-3,
         enable_post_step_jvp=True,
+        project_adamw_momentum=True,
+        momentum_damping=1.0,
         jvp_trigger_tol=1e-4,
         tangent_rank=12,
         dykstra_sweeps=16,
@@ -1267,6 +1401,7 @@ if __name__ == "__main__":
 
     # Stage 0 & Stage 1: Constrained continual SFT -> wire-format witness round-trip
     witnesses: List[MizpahLoRAWitness] = []
+    skill_val_sets: List[Tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, float, float]] = []
     for skill_idx, target_offset in enumerate((16, 80)):
         tr_ids = torch.randint(0, VOCAB_SIZE, (96, PROMPT_LEN), device=device)
         val_ids = torch.randint(0, VOCAB_SIZE, (48, PROMPT_LEN), device=device)
@@ -1275,7 +1410,7 @@ if __name__ == "__main__":
         tr_targets = (tr_ids[:, -1] % 8) + target_offset
         val_targets = (val_ids[:, -1] % 8) + target_offset
 
-        trainer.snapshot_stage_anchor()
+        trainer.snapshot_stage_anchor(reset_optimizer=True)
         for _ in range(25):
             trainer.step_sft(tr_ids, tr_pos, tr_targets, witnesses)
 
@@ -1295,14 +1430,18 @@ if __name__ == "__main__":
         raw_bytes = w.to_bytes(enforce_cap=True)
         w = MizpahLoRAWitness.from_bytes(raw_bytes, device=device, task_name=w.task_name)
         witnesses.append(w)
+
+        val_loss0, val_acc0 = eval_skill_val_metrics(model, val_ids, val_pos, val_targets)
+        skill_val_sets.append((w.task_name, val_ids, val_pos, val_targets, val_loss0, val_acc0))
         print(
             f"[Calibrated {w.task_name}] wire_bytes={len(raw_bytes):,} B "
             f"({len(raw_bytes) / 1024:.2f} KB <= 64.00 KB) | "
-            f"xi_dual={w.xi_dual.numel() * 4:,} B | val_maxvol={w.maxvol_bound:.4f}"
+            f"xi_dual={w.xi_dual.numel() * 4:,} B | val_maxvol={w.maxvol_bound:.4f} | "
+            f"val_ce={val_loss0:.4f}, val_acc={val_acc0 * 100:.1f}%"
         )
 
-    # Stage 2: Aggressive AdamW lr=4e-3 Ellipsoid-GRPO with post-step MIZPAH-JVP
-    trainer.snapshot_stage_anchor()
+    # Stage 2: Fresh AdamW moments for Ellipsoid-GRPO with post-step MIZPAH-JVP
+    trainer.snapshot_stage_anchor(reset_optimizer=True)
     B_PROMPTS, GROUP_G, GEN_LEN = 6, 4, 8
     rl_prompts = torch.randint(0, VOCAB_SIZE, (B_PROMPTS, 32), device=device)
     target_band_low, target_band_high = 160, 176
@@ -1332,7 +1471,14 @@ if __name__ == "__main__":
                 tag += " [ZERO-ADV]"
             print(
                 f"[Step {step_idx:02d}{tag}] r={rewards.mean().item():.3f} | "
-                f"loss={rep.loss_task.item():+.3f} | {stat_str}"
+                f"loss={rep.loss_task.item():+.3f} | mom_a={float(rep.mom_proj_alpha.item()):.2e} | "
+                f"{stat_str}"
             )
 
     print(f"[Summary] Post-step MIZPAH-JVP intervened on {jvp_interventions}/24 GRPO steps.")
+    for name, v_ids, v_pos, v_tgt, loss0, acc0 in skill_val_sets:
+        loss1, acc1 = eval_skill_val_metrics(model, v_ids, v_pos, v_tgt)
+        print(
+            f"[Retention {name}] val_ce: {loss0:.4f} -> {loss1:.4f} "
+            f"(delta={loss1 - loss0:+.4f}) | val_acc: {acc0 * 100:.1f}% -> {acc1 * 100:.1f}%"
+        )
