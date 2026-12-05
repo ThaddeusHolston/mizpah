@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+
+# Datasets & Model Checkpoints
+data/
+lora_zoo/
+*.pth
+*.pt
+*.bin
+*.safetensors
+
+# Jupyter / Colab
+.ipynb_checkpoints/
+
+# Generated Benchmark Outputs (keep curated results/ if tracked explicitly)
+*.png
+colab_v4_*.json
+benchmark_results_*.json
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

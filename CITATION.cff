@@ -1,0 +1,25 @@
+cff-version: 1.2.0
+title: "Mizpah: Iso-Memory Continual Learning via the Dual-Probe Canonical Observer Theorem"
+message: "If you use this software or benchmark suite, please cite it using these metadata."
+type: software
+authors:
+  - given-names: "Thaddeus"
+    family-names: "Holston"
+    # orcid: "https://orcid.org/0000-0000-0000-0000"
+version: "1.0.0"
+date-released: "2026-12-04"
+license: MIT
+repository-code: "https://github.com/ThaddeusHolston/mizpah"
+abstract: >-
+  PyTorch implementation and optimizer-parity, iso-memory continual learning
+  benchmark suite for Mizpah (Dual-Probe Canonical Observer Theorem),
+  featuring MaxVol compressed dual probes, zero-sync GPU Dykstra ellipsoid
+  projection, nonlinear Rockafellar-Wets Augmented Lagrangian optimization
+  (Mizpah-NL), and vectorized Universal-LoRA JVP support (Mizpah-JVP).
+keywords:
+  - mizpah
+  - continual-learning
+  - catastrophic-forgetting
+  - convex-optimization
+  - pytorch
+  - lora
