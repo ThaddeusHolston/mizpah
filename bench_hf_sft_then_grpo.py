@@ -8,11 +8,13 @@ checkpoint, compares two Stage 2 RL arms on BoolQ:
   2. Ellipsoid-GRPO     (beta_KL = 0, constrained by the sealed SST-2 + AG News witnesses)
 
 Measures new-task BoolQ reward/accuracy and prior-task retention (SST-2, AG News),
+including the exact CE decomposition:
+    CE_full(z, y) = Verb_NLL(z, y) + softplus(z_tail - z_{V_k})
 exporting JSON and Markdown summary tables.
 
 Usage:
     python bench_hf_sft_then_grpo.py
-    python bench_hf_sft_then_grpo.py --seeds 42 43 44 --grpo-steps 25 --group-size 4
+    python bench_hf_sft_then_grpo.py --model Qwen/Qwen2.5-0.5B --base-dtype bf16 --seeds 42 43 44
 """
 
 from __future__ import annotations
@@ -48,6 +50,33 @@ from mizpah_hf_peft import (
 
 
 # ---------------------------------------------------------------------------
+# 0. Precision Helpers (TF32 & Optional bf16 Base Model)
+# ---------------------------------------------------------------------------
+
+
+def _configure_cuda_precision(device: torch.device, enable_tf32: bool) -> bool:
+    if device.type != "cuda":
+        return False
+    torch.backends.cuda.matmul.allow_tf32 = bool(enable_tf32)
+    torch.backends.cudnn.allow_tf32 = bool(enable_tf32)
+    if hasattr(torch, "set_float32_matmul_precision"):
+        torch.set_float32_matmul_precision("high" if enable_tf32 else "highest")
+    return bool(enable_tf32)
+
+
+def _resolve_base_dtype(base_dtype_name: str, device: torch.device) -> Tuple[torch.dtype, str]:
+    if base_dtype_name == "bf16":
+        if device.type == "cuda" and not torch.cuda.is_bf16_supported():
+            print(
+                "[Warn] Current CUDA GPU does not natively support bf16; falling back to fp32.",
+                flush=True,
+            )
+            return torch.float32, "fp32"
+        return torch.bfloat16, "bf16"
+    return torch.float32, "fp32"
+
+
+# ---------------------------------------------------------------------------
 # 1. Dataset Loading (SST-2, AG News for SFT; BoolQ for GRPO)
 # ---------------------------------------------------------------------------
 
@@ -70,6 +99,14 @@ class ContinualTask:
     train: TaskSplit
     val: TaskSplit
     test: TaskSplit
+
+
+@dataclass
+class EvalMetrics:
+    ce: float         # Full-vocabulary cross-entropy
+    vnll: float       # Within-verbalizer NLL: z_{V_k} - z_y
+    tail_comp: float  # Tail competition loss: softplus(z_tail - z_{V_k}) = -log p(V_k | x)
+    acc: float        # Verbalizer accuracy
 
 
 def _resolve_single_token_id(tokenizer, candidates: Sequence[str]) -> int:
@@ -329,14 +366,21 @@ def evaluate_peft_split(
     pad_token_id: int,
     device: torch.device,
     batch_size: int = 32,
-) -> Tuple[float, float, float]:
-    """Returns (full_vocab_ce, verbalizer_nll, verbalizer_accuracy)."""
-    backbone, lm_head, _ = resolve_hf_backbone_and_head(model)
+) -> EvalMetrics:
+    """
+    Computes exact CE decomposition on the target verbalizer set V_k:
+      CE_full = Verb_NLL + softplus(z_tail - z_{V_k})
+    where z_{V_k} = logsumexp_{v in V_k} z_v and z_tail = logsumexp_{v not in V_k} z_v.
+    """
+    backbone, lm_head, vocab_size = resolve_hf_backbone_and_head(model)
     probe_mod = _PreHeadProbeModule(backbone, lm_head)
     verb_t = torch.tensor(verbalizer_ids, dtype=torch.long, device=device)
+    verb_mask = torch.zeros(vocab_size, dtype=torch.bool, device=device)
+    verb_mask[verb_t] = True
 
     total_ce = 0.0
     total_vnll = 0.0
+    total_tail_comp = 0.0
     correct = 0
     total = int(split.input_ids.size(0))
 
@@ -353,10 +397,21 @@ def evaluate_peft_split(
 
             v_logits = logits.index_select(-1, verb_t)
             total_vnll += float(F.cross_entropy(v_logits, b_cls, reduction="sum").item())
+
+            z_vk = torch.logsumexp(v_logits, dim=-1)
+            z_tail = torch.logsumexp(logits.masked_fill(verb_mask, float("-inf")), dim=-1)
+            total_tail_comp += float(F.softplus(z_tail - z_vk).sum().item())
+
             pred_cls = v_logits.argmax(dim=-1)
             correct += int((pred_cls == b_cls).sum().item())
 
-    return total_ce / float(total), total_vnll / float(total), correct / float(total)
+    inv_n = 1.0 / float(total)
+    return EvalMetrics(
+        ce=total_ce * inv_n,
+        vnll=total_vnll * inv_n,
+        tail_comp=total_tail_comp * inv_n,
+        acc=correct * inv_n,
+    )
 
 
 @torch.no_grad()
@@ -415,6 +470,7 @@ def run_seed(
     tokenizer,
     pad_token_id: int,
     eos_token_id: Optional[int],
+    base_dtype: torch.dtype,
     args: argparse.Namespace,
     device: torch.device,
 ) -> Dict[str, Any]:
@@ -432,7 +488,7 @@ def run_seed(
 
     torch.manual_seed(seed)
     base_model = AutoModelForCausalLM.from_pretrained(
-        args.model, dtype=torch.float32
+        args.model, dtype=base_dtype
     ).to(device)
     lora_cfg = LoraConfig(
         r=args.lora_rank,
@@ -443,6 +499,10 @@ def run_seed(
         task_type="CAUSAL_LM",
     )
     peft_model = get_peft_model(base_model, lora_cfg).to(device)
+    # Keep trainable LoRA adapters in FP32 for exact AdamW updates, Boyle-Dykstra, and vmap(jvp)
+    for param in peft_model.parameters():
+        if param.requires_grad and param.dtype != torch.float32:
+            param.data = param.data.float()
 
     sft_cfg = MizpahHFConfig(
         lr=args.sft_lr,
@@ -463,7 +523,7 @@ def run_seed(
     gen_sft = torch.Generator().manual_seed(seed + 1000)
     witnesses_bytes: List[Tuple[str, bytes]] = []
     witnesses: List[MizpahHFWitness] = []
-    pre_rl_metrics: Dict[str, Tuple[float, float, float]] = {}
+    pre_rl_metrics: Dict[str, EvalMetrics] = {}
 
     for stage_idx, task in enumerate((sst_task, ag_task)):
         trainer.snapshot_stage_anchor(reset_optimizer=True)
@@ -504,11 +564,13 @@ def run_seed(
 
         eval_strs = []
         for ev_t in (sst_task, ag_task)[: stage_idx + 1]:
-            ce, vnll, acc = evaluate_peft_split(
+            m = evaluate_peft_split(
                 peft_model, ev_t.test, ev_t.verbalizer_ids, pad_token_id, device
             )
-            pre_rl_metrics[ev_t.name] = (ce, vnll, acc)
-            eval_strs.append(f"{ev_t.name}={acc*100:.1f}% (ce={ce:.2f})")
+            pre_rl_metrics[ev_t.name] = m
+            eval_strs.append(
+                f"{ev_t.name}={m.acc*100:.1f}% (ce={m.ce:.2f}, vnll={m.vnll:.2f}, tail={m.tail_comp:.2f})"
+            )
         print(
             f"  [SFT Stage {stage_idx}:{task.name} | JVP={jvp_hits}/{args.sft_steps}] "
             + " | ".join(eval_strs),
@@ -517,16 +579,18 @@ def run_seed(
 
     # Snapshot exact post-Stage-1 state and pre-RL BoolQ baseline
     post_sft_lora = _snapshot_lora_weights(peft_model)
-    bq_pre_ce, bq_pre_vnll, bq_pre_acc = evaluate_peft_split(
+    bq_pre = evaluate_peft_split(
         peft_model, bq_task.test, bq_task.verbalizer_ids, pad_token_id, device
     )
     bq_pre_reward = evaluate_boolq_reward(
         trainer, tokenizer, bq_task.test, pad_token_id, eos_token_id, args.gen_len
     )
     print(
-        f"  [Pre-RL Baseline | seed={seed}] sst2={pre_rl_metrics['sst2'][2]*100:.1f}% | "
-        f"ag_news={pre_rl_metrics['ag_news'][2]*100:.1f}% | "
-        f"boolq_acc={bq_pre_acc*100:.1f}% | boolq_reward={bq_pre_reward:.3f}",
+        f"  [Pre-RL Baseline | seed={seed}] sst2={pre_rl_metrics['sst2'].acc*100:.1f}% "
+        f"(tail={pre_rl_metrics['sst2'].tail_comp:.2f}) | "
+        f"ag_news={pre_rl_metrics['ag_news'].acc*100:.1f}% "
+        f"(tail={pre_rl_metrics['ag_news'].tail_comp:.2f}) | "
+        f"boolq_acc={bq_pre.acc*100:.1f}% | boolq_reward={bq_pre_reward:.3f}",
         flush=True,
     )
 
@@ -577,7 +641,7 @@ def run_seed(
         train_rewards: List[float] = []
         jvp_hits = 0
 
-        for step_idx, idx_batch in enumerate(rl_schedule, start=1):
+        for idx_batch in rl_schedule:
             p_ids, p_mask, cls_y = extract_prompt_batch(bq_task.train, idx_batch, pad_token_id)
             rollout = rl_trainer.sample_rollouts(
                 prompt_ids=p_ids,
@@ -595,45 +659,57 @@ def run_seed(
             rep = rl_trainer.step_grpo(rollout, rewards, active_w)
             jvp_hits += int(rep.did_jvp_project)
 
-        sst_ce, sst_vnll, sst_acc = evaluate_peft_split(
+        sst_m = evaluate_peft_split(
             peft_model, sst_task.test, sst_task.verbalizer_ids, pad_token_id, device
         )
-        ag_ce, ag_vnll, ag_acc = evaluate_peft_split(
+        ag_m = evaluate_peft_split(
             peft_model, ag_task.test, ag_task.verbalizer_ids, pad_token_id, device
         )
-        bq_ce, bq_vnll, bq_acc = evaluate_peft_split(
+        bq_m = evaluate_peft_split(
             peft_model, bq_task.test, bq_task.verbalizer_ids, pad_token_id, device
         )
         bq_reward = evaluate_boolq_reward(
             rl_trainer, tokenizer, bq_task.test, pad_token_id, eos_token_id, args.gen_len
         )
 
-        sst_fgt = pre_rl_metrics["sst2"][2] - sst_acc
-        ag_fgt = pre_rl_metrics["ag_news"][2] - ag_acc
-        avg_fgt = 0.5 * (sst_fgt + ag_fgt)
-        avg_ce_delta = 0.5 * (
-            (sst_ce - pre_rl_metrics["sst2"][0]) + (ag_ce - pre_rl_metrics["ag_news"][0])
+        sst_pre = pre_rl_metrics["sst2"]
+        ag_pre = pre_rl_metrics["ag_news"]
+
+        avg_fgt = 0.5 * ((sst_pre.acc - sst_m.acc) + (ag_pre.acc - ag_m.acc))
+        avg_ce_delta = 0.5 * ((sst_m.ce - sst_pre.ce) + (ag_m.ce - ag_pre.ce))
+        avg_vnll_delta = 0.5 * ((sst_m.vnll - sst_pre.vnll) + (ag_m.vnll - ag_pre.vnll))
+        avg_tail_comp_delta = 0.5 * (
+            (sst_m.tail_comp - sst_pre.tail_comp) + (ag_m.tail_comp - ag_pre.tail_comp)
         )
-        avg_prior_acc = 0.5 * (sst_acc + ag_acc)
+        avg_prior_acc = 0.5 * (sst_m.acc + ag_m.acc)
         max_bytes = max(len(raw) for _, raw in witnesses_bytes) if use_mizpah else 0
 
         print(
             f"  [{arm_name:<18} | seed={seed} | JVP={jvp_hits}/{args.grpo_steps}] "
-            f"sst2={sst_acc*100:.1f}% (ce={sst_ce:.2f}) | "
-            f"ag_news={ag_acc*100:.1f}% (ce={ag_ce:.2f}) | "
-            f"boolq_acc={bq_acc*100:.1f}% | boolq_r={bq_reward:.3f} (delta={bq_reward - bq_pre_reward:+.3f})",
+            f"sst2={sst_m.acc*100:.1f}% (ce={sst_m.ce:.2f}, vnll={sst_m.vnll:.2f}, tail={sst_m.tail_comp:.2f}) | "
+            f"ag_news={ag_m.acc*100:.1f}% (ce={ag_m.ce:.2f}, vnll={ag_m.vnll:.2f}, tail={ag_m.tail_comp:.2f}) | "
+            f"boolq_acc={bq_m.acc*100:.1f}% | boolq_r={bq_reward:.3f} (delta={bq_reward - bq_pre_reward:+.3f})",
             flush=True,
         )
 
         arm_results[arm_name] = {
             "arm": arm_name,
             "seed": seed,
-            "sst2_acc": sst_acc,
-            "ag_news_acc": ag_acc,
+            "sst2_acc": sst_m.acc,
+            "sst2_ce": sst_m.ce,
+            "sst2_vnll": sst_m.vnll,
+            "sst2_tail_comp": sst_m.tail_comp,
+            "ag_news_acc": ag_m.acc,
+            "ag_news_ce": ag_m.ce,
+            "ag_news_vnll": ag_m.vnll,
+            "ag_news_tail_comp": ag_m.tail_comp,
             "avg_prior_acc": avg_prior_acc,
             "avg_forgetting": avg_fgt,
             "avg_ce_delta": avg_ce_delta,
-            "boolq_acc": bq_acc,
+            "avg_vnll_delta": avg_vnll_delta,
+            "avg_tail_comp_delta": avg_tail_comp_delta,
+            "boolq_acc": bq_m.acc,
+            "boolq_tail_comp": bq_m.tail_comp,
             "boolq_reward": bq_reward,
             "boolq_reward_delta": bq_reward - bq_pre_reward,
             "mean_train_reward": statistics.mean(train_rewards),
@@ -664,17 +740,21 @@ def _fmt_bytes(n_bytes: float) -> str:
 def render_summary(
     per_arm: Dict[str, List[Dict[str, Any]]],
     args: argparse.Namespace,
+    resolved_dtype: str,
+    tf32_active: bool,
 ) -> Tuple[Dict[str, Any], str]:
     summary: Dict[str, Any] = {}
     lines = [
         f"# Continual SFT -> Reference-Free Ellipsoid-GRPO ({args.model})",
         "",
         f"- **Pipeline:** SFT (`sst2` -> `ag_news`) -> GRPO (`boolq`, `beta_KL = 0`)",
+        f"- **Precision:** `base_dtype={resolved_dtype}` (`lora=fp32`), `tf32={tf32_active}`",
         f"- **Seeds:** {args.seeds} | **SFT Steps:** {args.sft_steps} (`lr={args.sft_lr}`) | **GRPO Steps:** {args.grpo_steps} (`lr={args.rl_lr}`, `G={args.group_size}`, `epochs={args.grpo_epochs}`)",
         f"- **MIZPAH:** `d_k={args.d_k}`, `V_k=minimal`, `eps_k={args.eps_k}`, `r_tan={args.tangent_rank}`",
+        f"- **CE Decomposition:** `Prior CE Delta = Prior Verb NLL Delta + Prior Tail Comp Delta`, where `Tail Comp = softplus(z_tail - z_{{V_k}}) = -log p(V_k | x)`",
         "",
-        "| Method | SST-2 Acc | AG News Acc | Avg Prior Forget | Prior CE Delta | BoolQ Acc | BoolQ Reward | Reward Delta | Memory / Task |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Method | SST-2 Acc | AG News Acc | Avg Prior Forget | Prior CE Delta | Prior Verb NLL Delta | Prior Tail Comp Delta | BoolQ Acc | BoolQ Reward | Reward Delta | Memory / Task |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
 
     for arm in ("Unconstrained-GRPO", "Ellipsoid-GRPO"):
@@ -683,6 +763,8 @@ def render_summary(
         a_m, a_s = _mean_std([r["ag_news_acc"] * 100 for r in runs])
         f_m, f_s = _mean_std([r["avg_forgetting"] * 100 for r in runs])
         c_m, c_s = _mean_std([r["avg_ce_delta"] for r in runs])
+        v_m, v_s = _mean_std([r["avg_vnll_delta"] for r in runs])
+        t_m, t_s = _mean_std([r["avg_tail_comp_delta"] for r in runs])
         ba_m, ba_s = _mean_std([r["boolq_acc"] * 100 for r in runs])
         br_m, br_s = _mean_std([r["boolq_reward"] for r in runs])
         bd_m, bd_s = _mean_std([r["boolq_reward_delta"] for r in runs])
@@ -693,6 +775,8 @@ def render_summary(
             "ag_news_acc_pct": {"mean": a_m, "std": a_s},
             "avg_forgetting_pct": {"mean": f_m, "std": f_s},
             "avg_ce_delta": {"mean": c_m, "std": c_s},
+            "avg_vnll_delta": {"mean": v_m, "std": v_s},
+            "avg_tail_comp_delta": {"mean": t_m, "std": t_s},
             "boolq_acc_pct": {"mean": ba_m, "std": ba_s},
             "boolq_reward": {"mean": br_m, "std": br_s},
             "boolq_reward_delta": {"mean": bd_m, "std": bd_s},
@@ -701,6 +785,7 @@ def render_summary(
         lines.append(
             f"| **{arm}** | {s_m:.1f} +/- {s_s:.1f}% | {a_m:.1f} +/- {a_s:.1f}% | "
             f"{f_m:+.1f} +/- {f_s:.1f}% | {c_m:+.3f} +/- {c_s:.3f} | "
+            f"{v_m:+.3f} +/- {v_s:.3f} | {t_m:+.3f} +/- {t_s:.3f} | "
             f"{ba_m:.1f} +/- {ba_s:.1f}% | **{br_m:.3f} +/- {br_s:.3f}** | "
             f"{bd_m:+.3f} +/- {bd_s:.3f} | {_fmt_bytes(mem_m)} |"
         )
@@ -712,6 +797,8 @@ def main() -> None:
     is_cpu = not torch.cuda.is_available()
     parser = argparse.ArgumentParser(description="Continual SFT -> Reference-Free Ellipsoid-GRPO Benchmark")
     parser.add_argument("--model", type=str, default="HuggingFaceTB/SmolLM2-135M")
+    parser.add_argument("--base-dtype", type=str, choices=["fp32", "bf16"], default="fp32")
+    parser.add_argument("--no-tf32", action="store_true", help="Disable CUDA TF32 Tensor Cores.")
     parser.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44])
     parser.add_argument("--sft-steps", type=int, default=15 if is_cpu else 30)
     parser.add_argument("--grpo-steps", type=int, default=10 if is_cpu else 25)
@@ -738,10 +825,12 @@ def main() -> None:
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    tf32_active = _configure_cuda_precision(device, enable_tf32=not args.no_tf32)
+    base_dtype, resolved_dtype = _resolve_base_dtype(args.base_dtype, device)
     print(
-        f"Device={device} | Model={args.model} | Seeds={args.seeds} | "
-        f"sft_steps={args.sft_steps} | grpo_steps={args.grpo_steps} | G={args.group_size} | "
-        f"eps_k={args.eps_k}",
+        f"Device={device} | Model={args.model} | base_dtype={resolved_dtype} (lora=fp32) | "
+        f"tf32={tf32_active} | Seeds={args.seeds} | sft_steps={args.sft_steps} | "
+        f"grpo_steps={args.grpo_steps} | G={args.group_size} | eps_k={args.eps_k}",
         flush=True,
     )
 
@@ -753,11 +842,11 @@ def main() -> None:
 
     per_arm: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
     for seed in args.seeds:
-        res = run_seed(seed, tokenizer, pad_id, eos_id, args, device)
+        res = run_seed(seed, tokenizer, pad_id, eos_id, base_dtype, args, device)
         for arm_name, metrics in res.items():
             per_arm[arm_name].append(metrics)
 
-    summary, md_table = render_summary(per_arm, args)
+    summary, md_table = render_summary(per_arm, args, resolved_dtype, tf32_active)
     print("\n" + md_table, flush=True)
 
     out_json = Path(args.out_json)
@@ -766,7 +855,17 @@ def main() -> None:
     out_md.parent.mkdir(parents=True, exist_ok=True)
 
     out_json.write_text(
-        json.dumps({"config": vars(args), "device": str(device), "summary": summary, "runs": dict(per_arm)}, indent=2),
+        json.dumps(
+            {
+                "config": vars(args),
+                "resolved_base_dtype": resolved_dtype,
+                "tf32_active": tf32_active,
+                "device": str(device),
+                "summary": summary,
+                "runs": dict(per_arm),
+            },
+            indent=2,
+        ),
         encoding="utf-8",
     )
     out_md.write_text(md_table, encoding="utf-8")

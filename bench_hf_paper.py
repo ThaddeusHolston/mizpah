@@ -8,12 +8,15 @@ Evaluates 4 continual LoRA methods across 3 real HuggingFace benchmarks
   3. O-LoRA         (merged per-task adapters + orthogonal A_i subspace regularization)
   4. ER-IsoByte     (stratified experience replay strictly capped to MIZPAH's byte footprint)
 
-Exports per-seed trajectories and mean +/- std tables to JSON and Markdown.
+Logs the exact cross-entropy decomposition:
+    CE_full(z, y) = Verb_NLL(z, y) + softplus(z_tail - z_{V_k})
+where softplus(z_tail - z_{V_k}) = -log p(V_k | x) is the exact inter-task tail
+competition loss. Exports per-seed trajectories and mean +/- std tables to JSON and Markdown.
 
-Usage (T4/A100 GPU recommended for full 3-seed paper table):
+Usage (L4/A100 GPU recommended for full 3-seed paper tables):
     python bench_hf_paper.py
     python bench_hf_paper.py --seeds 42 43 44 --steps 30 --n-train 500 --n-test 200
-    python bench_hf_paper.py --model Qwen/Qwen2.5-0.5B --steps 30 --eps-k 0.50
+    python bench_hf_paper.py --model Qwen/Qwen2.5-0.5B --base-dtype bf16 --steps 30 --eps-k 0.50
 """
 
 from __future__ import annotations
@@ -49,6 +52,40 @@ from mizpah_hf_peft import (
 
 
 # ---------------------------------------------------------------------------
+# 0. Precision Helpers (TF32 & Optional bf16 Base Model)
+# ---------------------------------------------------------------------------
+
+
+def _configure_cuda_precision(device: torch.device, enable_tf32: bool) -> bool:
+    if device.type != "cuda":
+        return False
+    torch.backends.cuda.matmul.allow_tf32 = bool(enable_tf32)
+    torch.backends.cudnn.allow_tf32 = bool(enable_tf32)
+    if hasattr(torch, "set_float32_matmul_precision"):
+        torch.set_float32_matmul_precision("high" if enable_tf32 else "highest")
+    return bool(enable_tf32)
+
+
+def _resolve_base_dtype(base_dtype_name: str, device: torch.device) -> Tuple[torch.dtype, str]:
+    if base_dtype_name == "bf16":
+        if device.type == "cuda" and not torch.cuda.is_bf16_supported():
+            print(
+                "[Warn] Current CUDA GPU does not natively support bf16; falling back to fp32.",
+                flush=True,
+            )
+            return torch.float32, "fp32"
+        return torch.bfloat16, "bf16"
+    return torch.float32, "fp32"
+
+
+def _cast_trainable_to_fp32(model: nn.Module) -> None:
+    """Keep LoRA parameters in FP32 for exact AdamW updates, Boyle-Dykstra, and vmap(jvp)."""
+    for param in model.parameters():
+        if param.requires_grad and param.dtype != torch.float32:
+            param.data = param.data.float()
+
+
+# ---------------------------------------------------------------------------
 # 1. Real HuggingFace Datasets (SST-2, AG News, BoolQ) with Shared Cue
 # ---------------------------------------------------------------------------
 
@@ -71,6 +108,14 @@ class ContinualTask:
     train: TaskSplit
     val: TaskSplit
     test: TaskSplit
+
+
+@dataclass
+class EvalMetrics:
+    ce: float         # Full-vocabulary cross-entropy
+    vnll: float       # Within-verbalizer NLL: z_{V_k} - z_y
+    tail_comp: float  # Tail competition loss: softplus(z_tail - z_{V_k}) = -log p(V_k | x)
+    acc: float        # Verbalizer accuracy
 
 
 def _resolve_single_token_id(tokenizer, candidates: Sequence[str]) -> int:
@@ -281,12 +326,13 @@ def load_real_continual_tasks(
 def _build_peft_model(
     model_name: str,
     lora_rank: int,
+    base_dtype: torch.dtype,
     seed: int,
     device: torch.device,
 ) -> nn.Module:
     torch.manual_seed(seed)
     base_model = AutoModelForCausalLM.from_pretrained(
-        model_name, dtype=torch.float32
+        model_name, dtype=base_dtype
     ).to(device)
     lora_cfg = LoraConfig(
         r=lora_rank,
@@ -296,7 +342,9 @@ def _build_peft_model(
         bias="none",
         task_type="CAUSAL_LM",
     )
-    return get_peft_model(base_model, lora_cfg).to(device)
+    peft_model = get_peft_model(base_model, lora_cfg).to(device)
+    _cast_trainable_to_fp32(peft_model)
+    return peft_model
 
 
 @torch.no_grad()
@@ -307,14 +355,21 @@ def evaluate_peft_split(
     pad_token_id: int,
     device: torch.device,
     batch_size: int = 32,
-) -> Tuple[float, float, float]:
-    """Returns (full_vocab_ce, verbalizer_nll, verbalizer_accuracy)."""
-    backbone, lm_head, _ = resolve_hf_backbone_and_head(model)
+) -> EvalMetrics:
+    """
+    Computes exact CE decomposition on the target verbalizer set V_k:
+      CE_full = Verb_NLL + softplus(z_tail - z_{V_k})
+    where z_{V_k} = logsumexp_{v in V_k} z_v and z_tail = logsumexp_{v not in V_k} z_v.
+    """
+    backbone, lm_head, vocab_size = resolve_hf_backbone_and_head(model)
     probe_mod = _PreHeadProbeModule(backbone, lm_head)
     verb_t = torch.tensor(verbalizer_ids, dtype=torch.long, device=device)
+    verb_mask = torch.zeros(vocab_size, dtype=torch.bool, device=device)
+    verb_mask[verb_t] = True
 
     total_ce = 0.0
     total_vnll = 0.0
+    total_tail_comp = 0.0
     correct = 0
     total = int(split.input_ids.size(0))
 
@@ -331,10 +386,21 @@ def evaluate_peft_split(
 
             v_logits = logits.index_select(-1, verb_t)
             total_vnll += float(F.cross_entropy(v_logits, b_cls, reduction="sum").item())
+
+            z_vk = torch.logsumexp(v_logits, dim=-1)
+            z_tail = torch.logsumexp(logits.masked_fill(verb_mask, float("-inf")), dim=-1)
+            total_tail_comp += float(F.softplus(z_tail - z_vk).sum().item())
+
             pred_cls = v_logits.argmax(dim=-1)
             correct += int((pred_cls == b_cls).sum().item())
 
-    return total_ce / float(total), total_vnll / float(total), correct / float(total)
+    inv_n = 1.0 / float(total)
+    return EvalMetrics(
+        ce=total_ce * inv_n,
+        vnll=total_vnll * inv_n,
+        tail_comp=total_tail_comp * inv_n,
+        acc=correct * inv_n,
+    )
 
 
 def _summarize_seed_matrices(
@@ -344,6 +410,7 @@ def _summarize_seed_matrices(
     acc_matrix: List[List[float]],
     ce_matrix: List[List[float]],
     vnll_matrix: List[List[float]],
+    tail_comp_matrix: List[List[float]],
     bytes_per_task: List[int],
     wall_sec: float,
 ) -> Dict[str, Any]:
@@ -351,11 +418,15 @@ def _summarize_seed_matrices(
     final_accs = acc_matrix[-1]
     final_ces = ce_matrix[-1]
     final_vnlls = vnll_matrix[-1]
+    final_tail_comps = tail_comp_matrix[-1]
 
     avg_acc = sum(final_accs) / n_tasks
     forgetting = [acc_matrix[k][k] - final_accs[k] for k in range(n_tasks - 1)]
     ce_deltas = [final_ces[k] - ce_matrix[k][k] for k in range(n_tasks - 1)]
     vnll_deltas = [final_vnlls[k] - vnll_matrix[k][k] for k in range(n_tasks - 1)]
+    tail_comp_deltas = [
+        final_tail_comps[k] - tail_comp_matrix[k][k] for k in range(n_tasks - 1)
+    ]
 
     return {
         "arm": arm_name,
@@ -364,15 +435,18 @@ def _summarize_seed_matrices(
         "final_accs": final_accs,
         "final_ces": final_ces,
         "final_vnlls": final_vnlls,
+        "final_tail_comps": final_tail_comps,
         "avg_acc": avg_acc,
         "avg_forgetting": sum(forgetting) / len(forgetting),
         "avg_ce_delta": sum(ce_deltas) / len(ce_deltas),
         "avg_vnll_delta": sum(vnll_deltas) / len(vnll_deltas),
+        "avg_tail_comp_delta": sum(tail_comp_deltas) / len(tail_comp_deltas),
         "max_bytes_per_task": max(bytes_per_task) if bytes_per_task else 0,
         "bytes_per_task": bytes_per_task,
         "acc_matrix": acc_matrix,
         "ce_matrix": ce_matrix,
         "vnll_matrix": vnll_matrix,
+        "tail_comp_matrix": tail_comp_matrix,
         "wall_sec": wall_sec,
     }
 
@@ -406,12 +480,13 @@ def run_mizpah_or_seq(
     tasks: Sequence[ContinualTask],
     batch_schedule: Sequence[Sequence[torch.Tensor]],
     pad_token_id: int,
+    base_dtype: torch.dtype,
     seed: int,
     args: argparse.Namespace,
     device: torch.device,
 ) -> Dict[str, Any]:
     t0 = time.perf_counter()
-    peft_model = _build_peft_model(args.model, args.lora_rank, seed, device)
+    peft_model = _build_peft_model(args.model, args.lora_rank, base_dtype, seed, device)
     cfg = MizpahHFConfig(
         lr=args.lr,
         weight_decay=0.0,
@@ -429,7 +504,7 @@ def run_mizpah_or_seq(
 
     witnesses: List[MizpahHFWitness] = []
     bytes_per_task: List[int] = []
-    acc_matrix, ce_matrix, vnll_matrix = [], [], []
+    acc_matrix, ce_matrix, vnll_matrix, tail_comp_matrix = [], [], [], []
 
     for stage_idx, task in enumerate(tasks):
         trainer.snapshot_stage_anchor(reset_optimizer=True)
@@ -469,20 +544,22 @@ def run_mizpah_or_seq(
                 flush=True,
             )
 
-        s_accs, s_ces, s_vnlls = [], [], []
+        s_accs, s_ces, s_vnlls, s_tails = [], [], [], []
         for ev_t in tasks[: stage_idx + 1]:
-            ce, vnll, acc = evaluate_peft_split(
+            m = evaluate_peft_split(
                 peft_model, ev_t.test, ev_t.verbalizer_ids, pad_token_id, device
             )
-            s_ces.append(ce)
-            s_vnlls.append(vnll)
-            s_accs.append(acc)
+            s_ces.append(m.ce)
+            s_vnlls.append(m.vnll)
+            s_tails.append(m.tail_comp)
+            s_accs.append(m.acc)
         acc_matrix.append(s_accs)
         ce_matrix.append(s_ces)
         vnll_matrix.append(s_vnlls)
+        tail_comp_matrix.append(s_tails)
 
         summary = " | ".join(
-            f"{tasks[k].name}={s_accs[k]*100:.1f}% (ce={s_ces[k]:.2f})"
+            f"{tasks[k].name}={s_accs[k]*100:.1f}% (ce={s_ces[k]:.2f}, vnll={s_vnlls[k]:.2f}, tail={s_tails[k]:.2f})"
             for k in range(stage_idx + 1)
         )
         print(
@@ -491,7 +568,15 @@ def run_mizpah_or_seq(
         )
 
     return _summarize_seed_matrices(
-        arm_name, seed, tasks, acc_matrix, ce_matrix, vnll_matrix, bytes_per_task, time.perf_counter() - t0
+        arm_name,
+        seed,
+        tasks,
+        acc_matrix,
+        ce_matrix,
+        vnll_matrix,
+        tail_comp_matrix,
+        bytes_per_task,
+        time.perf_counter() - t0,
     )
 
 
@@ -499,6 +584,7 @@ def run_olora(
     tasks: Sequence[ContinualTask],
     batch_schedule: Sequence[Sequence[torch.Tensor]],
     pad_token_id: int,
+    base_dtype: torch.dtype,
     seed: int,
     args: argparse.Namespace,
     device: torch.device,
@@ -511,7 +597,7 @@ def run_olora(
     t0 = time.perf_counter()
     torch.manual_seed(seed)
     base_model = AutoModelForCausalLM.from_pretrained(
-        args.model, dtype=torch.float32
+        args.model, dtype=base_dtype
     ).to(device)
     lora_cfg = LoraConfig(
         r=args.lora_rank,
@@ -524,12 +610,13 @@ def run_olora(
 
     past_A_bank: List[Dict[str, torch.Tensor]] = []
     bytes_per_task: List[int] = []
-    acc_matrix, ce_matrix, vnll_matrix = [], [], []
+    acc_matrix, ce_matrix, vnll_matrix, tail_comp_matrix = [], [], [], []
     peft_model: Optional[nn.Module] = None
 
     for stage_idx, task in enumerate(tasks):
         torch.manual_seed(seed + stage_idx * 100)
         peft_model = get_peft_model(base_model, lora_cfg).to(device)
+        _cast_trainable_to_fp32(peft_model)
         trainable = [p for p in peft_model.parameters() if p.requires_grad]
         curr_A = {
             name: p
@@ -548,7 +635,7 @@ def run_olora(
             out = peft_model(
                 input_ids=b_ids, attention_mask=b_mask, labels=b_lbl, use_cache=False
             )
-            loss = out.loss
+            loss = out.loss.float()
 
             if past_A_bank and args.olora_lambda1 > 0.0:
                 orth_loss = torch.zeros((), dtype=torch.float32, device=device)
@@ -567,20 +654,22 @@ def run_olora(
             loss.backward()
             optimizer.step()
 
-        s_accs, s_ces, s_vnlls = [], [], []
+        s_accs, s_ces, s_vnlls, s_tails = [], [], [], []
         for ev_t in tasks[: stage_idx + 1]:
-            ce, vnll, acc = evaluate_peft_split(
+            m = evaluate_peft_split(
                 peft_model, ev_t.test, ev_t.verbalizer_ids, pad_token_id, device
             )
-            s_ces.append(ce)
-            s_vnlls.append(vnll)
-            s_accs.append(acc)
+            s_ces.append(m.ce)
+            s_vnlls.append(m.vnll)
+            s_tails.append(m.tail_comp)
+            s_accs.append(m.acc)
         acc_matrix.append(s_accs)
         ce_matrix.append(s_ces)
         vnll_matrix.append(s_vnlls)
+        tail_comp_matrix.append(s_tails)
 
         summary = " | ".join(
-            f"{tasks[k].name}={s_accs[k]*100:.1f}% (ce={s_ces[k]:.2f})"
+            f"{tasks[k].name}={s_accs[k]*100:.1f}% (ce={s_ces[k]:.2f}, vnll={s_vnlls[k]:.2f}, tail={s_tails[k]:.2f})"
             for k in range(stage_idx + 1)
         )
         print(
@@ -590,13 +679,21 @@ def run_olora(
 
         if stage_idx < len(tasks) - 1:
             saved_A = {name: p.detach().clone() for name, p in curr_A.items()}
-            subspace_bytes = sum(t.numel() * 4 for t in saved_A.values())
+            subspace_bytes = sum(t.numel() * t.element_size() for t in saved_A.values())
             past_A_bank.append(saved_A)
             bytes_per_task.append(subspace_bytes)
             base_model = peft_model.merge_and_unload()
 
     return _summarize_seed_matrices(
-        "O-LoRA", seed, tasks, acc_matrix, ce_matrix, vnll_matrix, bytes_per_task, time.perf_counter() - t0
+        "O-LoRA",
+        seed,
+        tasks,
+        acc_matrix,
+        ce_matrix,
+        vnll_matrix,
+        tail_comp_matrix,
+        bytes_per_task,
+        time.perf_counter() - t0,
     )
 
 
@@ -652,19 +749,20 @@ def run_er_isobyte(
     batch_schedule: Sequence[Sequence[torch.Tensor]],
     byte_budgets: Sequence[int],
     pad_token_id: int,
+    base_dtype: torch.dtype,
     seed: int,
     args: argparse.Namespace,
     device: torch.device,
 ) -> Dict[str, Any]:
     """Iso-byte Experience Replay strictly matched to MIZPAH-NL-LORA's wire footprint."""
     t0 = time.perf_counter()
-    peft_model = _build_peft_model(args.model, args.lora_rank, seed, device)
+    peft_model = _build_peft_model(args.model, args.lora_rank, base_dtype, seed, device)
     trainable = [p for p in peft_model.parameters() if p.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=args.lr, weight_decay=0.0)
 
     replay_buffers: List[TaskSplit] = []
     bytes_per_task: List[int] = []
-    acc_matrix, ce_matrix, vnll_matrix = [], [], []
+    acc_matrix, ce_matrix, vnll_matrix, tail_comp_matrix = [], [], [], []
     er_gen = torch.Generator().manual_seed(seed + 50_000)
 
     for stage_idx, task in enumerate(tasks):
@@ -688,7 +786,7 @@ def run_er_isobyte(
 
             loss_curr = peft_model(
                 input_ids=b_ids, attention_mask=b_mask, labels=b_lbl, use_cache=False
-            ).loss
+            ).loss.float()
 
             if n_rep > 0 and rep_ids is not None:
                 r_idx = torch.randint(0, n_rep, (args.batch_size,), generator=er_gen)
@@ -697,7 +795,7 @@ def run_er_isobyte(
                 r_lbl = rep_lbl[r_idx].to(device)
                 loss_rep = peft_model(
                     input_ids=r_ids, attention_mask=r_mask, labels=r_lbl, use_cache=False
-                ).loss
+                ).loss.float()
                 loss = 0.5 * loss_curr + 0.5 * loss_rep
             else:
                 loss = loss_curr
@@ -713,21 +811,23 @@ def run_er_isobyte(
             replay_buffers.append(buf)
             bytes_per_task.append(used_bytes)
 
-        s_accs, s_ces, s_vnlls = [], [], []
+        s_accs, s_ces, s_vnlls, s_tails = [], [], [], []
         for ev_t in tasks[: stage_idx + 1]:
-            ce, vnll, acc = evaluate_peft_split(
+            m = evaluate_peft_split(
                 peft_model, ev_t.test, ev_t.verbalizer_ids, pad_token_id, device
             )
-            s_ces.append(ce)
-            s_vnlls.append(vnll)
-            s_accs.append(acc)
+            s_ces.append(m.ce)
+            s_vnlls.append(m.vnll)
+            s_tails.append(m.tail_comp)
+            s_accs.append(m.acc)
         acc_matrix.append(s_accs)
         ce_matrix.append(s_ces)
         vnll_matrix.append(s_vnlls)
+        tail_comp_matrix.append(s_tails)
 
         n_stored = sum(int(b.input_ids.size(0)) for b in replay_buffers)
         summary = " | ".join(
-            f"{tasks[k].name}={s_accs[k]*100:.1f}% (ce={s_ces[k]:.2f})"
+            f"{tasks[k].name}={s_accs[k]*100:.1f}% (ce={s_ces[k]:.2f}, vnll={s_vnlls[k]:.2f}, tail={s_tails[k]:.2f})"
             for k in range(stage_idx + 1)
         )
         print(
@@ -736,7 +836,15 @@ def run_er_isobyte(
         )
 
     return _summarize_seed_matrices(
-        "ER-IsoByte", seed, tasks, acc_matrix, ce_matrix, vnll_matrix, bytes_per_task, time.perf_counter() - t0
+        "ER-IsoByte",
+        seed,
+        tasks,
+        acc_matrix,
+        ce_matrix,
+        vnll_matrix,
+        tail_comp_matrix,
+        bytes_per_task,
+        time.perf_counter() - t0,
     )
 
 
@@ -764,6 +872,8 @@ def _fmt_bytes(n_bytes: float) -> str:
 def aggregate_and_render_markdown(
     per_arm_runs: Dict[str, List[Dict[str, Any]]],
     args: argparse.Namespace,
+    resolved_dtype: str,
+    tf32_active: bool,
 ) -> Tuple[Dict[str, Any], str]:
     arm_order = ["SEQ-LoRA", "O-LoRA", "ER-IsoByte", "MIZPAH-NL-LORA"]
     summary_rows: Dict[str, Any] = {}
@@ -773,11 +883,13 @@ def aggregate_and_render_markdown(
         f"# Continual LLM Benchmark ({args.model})",
         "",
         f"- **Tasks:** `sst2` -> `ag_news` -> `boolq` (shared `Answer:` cue)",
+        f"- **Precision:** `base_dtype={resolved_dtype}` (`lora=fp32`), `tf32={tf32_active}`",
         f"- **Seeds:** {args.seeds} | **Steps/Task:** {args.steps} | **Batch Size:** {args.batch_size} | **LR:** {args.lr}",
         f"- **MIZPAH Config:** `d_k={args.d_k}`, `V_k={v_k_label}`, `eps_k={args.eps_k}`, `r_tan={args.tangent_rank}`, `max_jvp_iters={args.max_jvp_iters}`",
+        f"- **CE Decomposition:** `Avg CE Delta = Avg Verb NLL Delta + Avg Tail Comp Delta`, where `Tail Comp = softplus(z_tail - z_{{V_k}}) = -log p(V_k | x)`",
         "",
-        "| Method | SST-2 Acc | AG News Acc | BoolQ Acc | Avg Acc | Avg Forget | Avg CE Delta | Avg Verb NLL Delta | Memory / Task |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Method | SST-2 Acc | AG News Acc | BoolQ Acc | Avg Acc | Avg Forget | Avg CE Delta | Avg Verb NLL Delta | Avg Tail Comp Delta | Memory / Task |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
 
     for arm in arm_order:
@@ -792,6 +904,7 @@ def aggregate_and_render_markdown(
         fgt_m, fgt_s = _mean_std([r["avg_forgetting"] * 100 for r in runs])
         ce_m, ce_s = _mean_std([r["avg_ce_delta"] for r in runs])
         vn_m, vn_s = _mean_std([r["avg_vnll_delta"] for r in runs])
+        tc_m, tc_s = _mean_std([r["avg_tail_comp_delta"] for r in runs])
         mem_m = statistics.mean([r["max_bytes_per_task"] for r in runs])
         wall_m = statistics.mean([r["wall_sec"] for r in runs])
 
@@ -803,6 +916,7 @@ def aggregate_and_render_markdown(
             "avg_forgetting_pct": {"mean": fgt_m, "std": fgt_s},
             "avg_ce_delta": {"mean": ce_m, "std": ce_s},
             "avg_vnll_delta": {"mean": vn_m, "std": vn_s},
+            "avg_tail_comp_delta": {"mean": tc_m, "std": tc_s},
             "max_bytes_per_task": int(round(mem_m)),
             "mean_wall_sec": wall_m,
         }
@@ -811,7 +925,7 @@ def aggregate_and_render_markdown(
             f"| **{arm}** | {t0_m:.1f} +/- {t0_s:.1f}% | {t1_m:.1f} +/- {t1_s:.1f}% | "
             f"{t2_m:.1f} +/- {t2_s:.1f}% | **{acc_m:.1f} +/- {acc_s:.1f}%** | "
             f"{fgt_m:+.1f} +/- {fgt_s:.1f}% | {ce_m:+.3f} +/- {ce_s:.3f} | "
-            f"{vn_m:+.3f} +/- {vn_s:.3f} | {_fmt_bytes(mem_m)} |"
+            f"{vn_m:+.3f} +/- {vn_s:.3f} | {tc_m:+.3f} +/- {tc_s:.3f} | {_fmt_bytes(mem_m)} |"
         )
 
     return summary_rows, "\n".join(lines) + "\n"
@@ -823,6 +937,8 @@ def main() -> None:
         description="3-Seed Continual LLM Paper Benchmark: SEQ-LoRA vs O-LoRA vs ER-IsoByte vs MIZPAH-NL-LORA"
     )
     parser.add_argument("--model", type=str, default="HuggingFaceTB/SmolLM2-135M")
+    parser.add_argument("--base-dtype", type=str, choices=["fp32", "bf16"], default="fp32")
+    parser.add_argument("--no-tf32", action="store_true", help="Disable CUDA TF32 Tensor Cores.")
     parser.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44])
     parser.add_argument("--steps", type=int, default=15 if is_cpu else 30)
     parser.add_argument("--batch-size", type=int, default=4 if is_cpu else 8)
@@ -850,11 +966,13 @@ def main() -> None:
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    tf32_active = _configure_cuda_precision(device, enable_tf32=not args.no_tf32)
+    base_dtype, resolved_dtype = _resolve_base_dtype(args.base_dtype, device)
     v_k_label = "minimal" if args.max_verbalizer is None else str(args.max_verbalizer)
     print(
-        f"Device={device} | Model={args.model} | Seeds={args.seeds} | "
-        f"steps={args.steps} | bsz={args.batch_size} | max_len={args.max_len} | "
-        f"lr={args.lr} | d_k={args.d_k} | V_k={v_k_label} | "
+        f"Device={device} | Model={args.model} | base_dtype={resolved_dtype} (lora=fp32) | "
+        f"tf32={tf32_active} | Seeds={args.seeds} | steps={args.steps} | bsz={args.batch_size} | "
+        f"max_len={args.max_len} | lr={args.lr} | d_k={args.d_k} | V_k={v_k_label} | "
         f"r_tan={args.tangent_rank} | eps_k={args.eps_k}",
         flush=True,
     )
@@ -881,24 +999,26 @@ def main() -> None:
 
         # Run MIZPAH first so ER-IsoByte matches its exact serialized byte footprint per task
         r_mzp = run_mizpah_or_seq(
-            "MIZPAH-NL-LORA", True, tasks, batch_schedule, pad_id, seed, args, device
+            "MIZPAH-NL-LORA", True, tasks, batch_schedule, pad_id, base_dtype, seed, args, device
         )
         per_arm_runs["MIZPAH-NL-LORA"].append(r_mzp)
 
         r_seq = run_mizpah_or_seq(
-            "SEQ-LoRA", False, tasks, batch_schedule, pad_id, seed, args, device
+            "SEQ-LoRA", False, tasks, batch_schedule, pad_id, base_dtype, seed, args, device
         )
         per_arm_runs["SEQ-LoRA"].append(r_seq)
 
-        r_olo = run_olora(tasks, batch_schedule, pad_id, seed, args, device)
+        r_olo = run_olora(tasks, batch_schedule, pad_id, base_dtype, seed, args, device)
         per_arm_runs["O-LoRA"].append(r_olo)
 
         r_er = run_er_isobyte(
-            tasks, batch_schedule, r_mzp["bytes_per_task"], pad_id, seed, args, device
+            tasks, batch_schedule, r_mzp["bytes_per_task"], pad_id, base_dtype, seed, args, device
         )
         per_arm_runs["ER-IsoByte"].append(r_er)
 
-    summary_rows, md_table = aggregate_and_render_markdown(per_arm_runs, args)
+    summary_rows, md_table = aggregate_and_render_markdown(
+        per_arm_runs, args, resolved_dtype, tf32_active
+    )
     print("\n" + md_table, flush=True)
 
     out_json_path = Path(args.out_json)
@@ -908,6 +1028,8 @@ def main() -> None:
 
     payload = {
         "config": vars(args),
+        "resolved_base_dtype": resolved_dtype,
+        "tf32_active": tf32_active,
         "device": str(device),
         "summary": summary_rows,
         "runs": dict(per_arm_runs),
