@@ -7,16 +7,18 @@ checkpoint, compares two paired Stage 2 RL arms on BoolQ (beta_KL = 0):
   1. Unconstrained-GRPO (no prior-task constraints)
   2. Ellipsoid-GRPO     (constrained by the sealed SST-2 + AG News witnesses)
 
-Supports preregistered equal-step (e.g. step 60) paired comparisons, scheduled
-10-step checkpoint evaluations with exact Yes/No prediction & confusion counts,
-training-sampler contrast diagnostics, and first-crossing reward-matched analyses
-at prespecified targets (0.55 and 0.60).
+Preregistered analyses & exact arithmetic:
+  - Reward thresholds (e.g. "0.55", "0.60") and inclusive tolerance ("0.03") are
+    parsed as exact decimal Fractions and compared against exact count-derived
+    rewards Fraction(9*C + V, 10*N), eliminating float32 summation boundary flips.
+  - Per-checkpoint predicted Yes/No/Invalid counts and 2x2 confusion matrices.
+  - Separate accounting of outer triggered rollout steps, inner projected optimizer
+    updates, active witness backward passes, and directly synchronized projector time.
 
 Exact CE decomposition on prior tasks (at common example/task weighting):
     CE_full(z, y) = Verb_NLL(z, y) + softplus(z_tail - z_{V_k})
 
 Usage:
-    python bench_hf_sft_then_grpo.py
     python bench_hf_sft_then_grpo.py --model Qwen/Qwen2.5-0.5B --seeds 42 43 44 \
         --max-len 192 --sft-steps 30 --grpo-steps 60 --eval-every 10 \
         --rl-lr 5e-4 --group-size 8 --temperature 1.15 --projection-mode newton_dykstra
@@ -27,6 +29,7 @@ from __future__ import annotations
 import argparse
 from collections import defaultdict
 from dataclasses import dataclass
+from fractions import Fraction
 import json
 from pathlib import Path
 import random
@@ -116,10 +119,13 @@ class EvalMetrics:
 
 @dataclass
 class BoolQEvalMetrics:
-    reward: float             # Mean verifiable rollout reward ({1.0, 0.1, 0.0})
-    valid_rate: float         # Fraction of completions starting with 'yes' or 'no'
-    correct_rate: float       # Fraction of completions matching the exact ground-truth word
-    acc_given_valid: float    # Correct / Valid (0.0 if no valid outputs)
+    reward: float             # Float display of exact count-derived reward (9*C + V) / (10*N)
+    exact_reward: Fraction    # Exact rational reward Fraction(9*C + V, 10*N)
+    n_valid: int              # Count of completions starting with 'yes' or 'no'
+    n_correct: int            # Count of completions matching exact ground-truth word
+    valid_rate: float         # n_valid / n_eval
+    correct_rate: float       # n_correct / n_eval
+    acc_given_valid: float    # n_correct / n_valid (0.0 if n_valid == 0)
     n_eval: int               # Number of evaluated prompts
     majority_baseline: float  # Majority-class fraction on the evaluated subset
     n_pred_yes: int           # Count of completions starting with 'yes'
@@ -323,11 +329,6 @@ def extract_prompt_batch(
     indices: torch.Tensor,
     pad_token_id: int,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """
-    Slices out the prompt-only prefix (ending at eval_pos, excluding the ground-truth
-    answer token) so sample_rollouts generates completions from '\\nAnswer:'.
-    Returns (prompt_ids, prompt_mask, class_indices).
-    """
     bsz = int(indices.numel())
     rows: List[torch.Tensor] = []
     for idx in indices.tolist():
@@ -346,6 +347,13 @@ def extract_prompt_batch(
     return p_ids, p_mask, cls_y
 
 
+def exact_boolq_reward_fraction(n_correct: int, n_valid: int, n_total: int) -> Fraction:
+    """Exact rational BoolQ reward (9*C + V) / (10*N) for {1.0, 0.1, 0.0} reward map."""
+    if n_total <= 0:
+        raise ValueError(f"n_total must be > 0, got {n_total}.")
+    return Fraction(9 * int(n_correct) + int(n_valid), 10 * int(n_total))
+
+
 def score_boolq_completions_detailed(
     tokenizer,
     completion_ids: torch.Tensor,
@@ -357,10 +365,6 @@ def score_boolq_completions_detailed(
       +1.0 if the first generated word matches ground truth ('yes' or 'no')
       +0.1 format bonus if it starts with the opposite valid yes/no label
        0.0 otherwise (off-format / unrelated tokens)
-
-    Returns:
-      rewards: (B, G) float32 tensor on completion_ids.device
-      counts:  exact integer numerators/denominators and 2x2 Yes/No confusion counts
     """
     bsz = int(class_indices.numel())
     comp_cpu = completion_ids.detach().cpu().tolist()
@@ -376,7 +380,6 @@ def score_boolq_completions_detailed(
 
     for i in range(bsz):
         is_true_yes = (y_cpu[i] == 1)
-        target_word = "yes" if is_true_yes else "no"
         for g in range(group_size):
             toks = comp_cpu[i * group_size + g]
             text = tokenizer.decode(toks, skip_special_tokens=True).strip().lower()
@@ -441,11 +444,6 @@ def evaluate_peft_split(
     device: torch.device,
     batch_size: int = 32,
 ) -> EvalMetrics:
-    """
-    Computes exact CE decomposition on the target verbalizer set V_k:
-      CE_full = Verb_NLL + softplus(z_tail - z_{V_k})
-    where z_{V_k} = logsumexp_{v in V_k} z_v and z_tail = logsumexp_{v not in V_k} z_v.
-    """
     backbone, lm_head, vocab_size = resolve_hf_backbone_and_head(model)
     probe_mod = _PreHeadProbeModule(backbone, lm_head)
     verb_t = torch.tensor(verbalizer_ids, dtype=torch.long, device=device)
@@ -504,17 +502,11 @@ def evaluate_boolq_reward(
     batch_size: int = 32,
     temperature: float = 0.7,
 ) -> BoolQEvalMetrics:
-    """
-    Measures held-out BoolQ rollout reward, format validity, exact correctness,
-    and predicted Yes/No confusion counts under a forked deterministic RNG stream
-    so both arms share identical evaluation draws.
-    """
     total_avail = int(split.input_ids.size(0))
     n = total_avail if eval_samples <= 0 else min(eval_samples, total_avail)
     pos_count = int((split.class_indices[:n] == 1).sum().item())
     majority_baseline = max(pos_count, n - pos_count) / float(n)
 
-    total_r = 0.0
     totals: Dict[str, int] = defaultdict(int)
     fork_devices = [torch.cuda.current_device()] if device.type == "cuda" else []
 
@@ -534,17 +526,20 @@ def evaluate_boolq_reward(
                 eos_token_id=eos_token_id,
                 temperature=temperature,
             )
-            r, counts = score_boolq_completions_detailed(
+            _, counts = score_boolq_completions_detailed(
                 tokenizer, rollout.completion_ids, cls_y, group_size=1
             )
-            total_r += float(r.sum().item())
             for k, v in counts.items():
                 totals[k] += v
 
     n_valid = totals["n_valid"]
     n_correct = totals["n_correct"]
+    exact_r = exact_boolq_reward_fraction(n_correct=n_correct, n_valid=n_valid, n_total=n)
     return BoolQEvalMetrics(
-        reward=total_r / float(n),
+        reward=float(exact_r),
+        exact_reward=exact_r,
+        n_valid=n_valid,
+        n_correct=n_correct,
         valid_rate=n_valid / float(n),
         correct_rate=n_correct / float(n),
         acc_given_valid=(n_correct / float(n_valid)) if n_valid > 0 else 0.0,
@@ -562,10 +557,19 @@ def evaluate_boolq_reward(
     )
 
 
-def _boolq_eval_dict(bq_eval: BoolQEvalMetrics, pre_reward: Optional[float] = None) -> Dict[str, Any]:
+def _boolq_eval_dict(
+    bq_eval: BoolQEvalMetrics, pre_exact_reward: Optional[Fraction] = None
+) -> Dict[str, Any]:
     inv_n = 1.0 / float(bq_eval.n_eval)
+    raw_num = 9 * bq_eval.n_correct + bq_eval.n_valid
+    raw_den = 10 * bq_eval.n_eval
     d: Dict[str, Any] = {
         "boolq_reward": bq_eval.reward,
+        "boolq_reward_exact_num": raw_num,
+        "boolq_reward_exact_den": raw_den,
+        "boolq_reward_exact_str": f"{bq_eval.exact_reward.numerator}/{bq_eval.exact_reward.denominator}",
+        "boolq_eval_n_valid": bq_eval.n_valid,
+        "boolq_eval_n_correct": bq_eval.n_correct,
         "boolq_eval_valid_rate": bq_eval.valid_rate,
         "boolq_eval_correct_rate": bq_eval.correct_rate,
         "boolq_eval_acc_given_valid": bq_eval.acc_given_valid,
@@ -585,8 +589,10 @@ def _boolq_eval_dict(bq_eval: BoolQEvalMetrics, pre_reward: Optional[float] = No
             "inv_true_no": bq_eval.inv_true_no,
         },
     }
-    if pre_reward is not None:
-        d["boolq_reward_delta"] = bq_eval.reward - pre_reward
+    if pre_exact_reward is not None:
+        delta_f = bq_eval.exact_reward - pre_exact_reward
+        d["boolq_reward_delta"] = float(delta_f)
+        d["boolq_reward_delta_exact_str"] = f"{delta_f.numerator}/{delta_f.denominator}"
     return d
 
 
@@ -652,7 +658,7 @@ def _evaluate_checkpoint(
         "boolq_ce": bq_m.ce,
         "boolq_vnll": bq_m.vnll,
         "boolq_tail_comp": bq_m.tail_comp,
-        **_boolq_eval_dict(bq_eval, pre_reward=bq_pre_eval.reward),
+        **_boolq_eval_dict(bq_eval, pre_exact_reward=bq_pre_eval.exact_reward),
     }
 
 
@@ -797,7 +803,6 @@ def run_seed(
             flush=True,
         )
 
-    # Snapshot exact post-Stage-1 state and step-0 pre-RL baseline
     post_sft_lora = _snapshot_lora_weights(peft_model)
     bq_pre = evaluate_peft_split(
         peft_model, bq_task.test, bq_task.verbalizer_ids, pad_token_id, device
@@ -830,7 +835,7 @@ def run_seed(
         "avg_tail_comp_delta": 0.0,
         "boolq_acc": bq_pre.acc,
         "boolq_tail_comp": bq_pre.tail_comp,
-        **_boolq_eval_dict(bq_pre_eval, pre_reward=bq_pre_eval.reward),
+        **_boolq_eval_dict(bq_pre_eval, pre_exact_reward=bq_pre_eval.exact_reward),
     }
     print(
         f"  [Pre-RL Step 0 | seed={seed}] sst2={pre_rl_metrics['sst2'].acc*100:.1f}% "
@@ -842,7 +847,6 @@ def run_seed(
         flush=True,
     )
 
-    # Shared prompt schedule for both GRPO arms
     gen_rl = torch.Generator().manual_seed(seed + 20_000)
     n_bq = int(bq_task.train.input_ids.size(0))
     rl_schedule = [
@@ -872,6 +876,7 @@ def run_seed(
             lambda_tr=1e-3 if use_mizpah else 0.0,
             enable_post_step_jvp=use_mizpah,
             projection_mode=args.projection_mode,
+            sync_proj_timing=use_mizpah,
             project_adamw_momentum=use_mizpah,
             momentum_proj_tol=0.05,
             momentum_damping=0.5,
@@ -899,7 +904,11 @@ def run_seed(
         cum_groups = 0
         cum_pred_yes = 0
         cum_pred_no = 0
-        cum_jvp_hits = 0
+        cum_outer_triggers = 0
+        cum_inner_proj = 0
+        cum_active_bwd = 0
+        cum_proj_wall_sec = 0.0
+        all_feasible_verified = True
         train_rewards: List[float] = []
         step_diagnostics: List[Dict[str, Any]] = []
         checkpoints: List[Dict[str, Any]] = []
@@ -917,8 +926,10 @@ def run_seed(
             rewards, counts = score_boolq_completions_detailed(
                 tokenizer, rollout.completion_ids, cls_y, group_size=args.group_size
             )
-            step_mean_r = float(rewards.mean().item())
-            train_rewards.append(step_mean_r)
+            step_exact_r = exact_boolq_reward_fraction(
+                counts["n_correct"], counts["n_valid"], counts["n_total"]
+            )
+            train_rewards.append(float(step_exact_r))
 
             rep = rl_trainer.step_grpo(rollout, rewards, active_w)
             did_proj = bool(rep.did_jvp_project)
@@ -930,12 +941,16 @@ def run_seed(
             cum_groups += counts["n_groups"]
             cum_pred_yes += counts["n_pred_yes"]
             cum_pred_no += counts["n_pred_no"]
-            cum_jvp_hits += int(did_proj)
+            cum_outer_triggers += int(did_proj)
+            cum_inner_proj += int(rep.inner_proj_count)
+            cum_active_bwd += int(rep.active_witness_backwards)
+            cum_proj_wall_sec += float(rep.proj_wall_sec)
+            all_feasible_verified = all_feasible_verified and bool(rep.feasible_verified)
 
             step_diagnostics.append(
                 {
                     "step": step_idx,
-                    "mean_reward": step_mean_r,
+                    "mean_reward": float(step_exact_r),
                     "n_valid": counts["n_valid"],
                     "n_correct": counts["n_correct"],
                     "n_total": counts["n_total"],
@@ -947,10 +962,15 @@ def run_seed(
                     "n_groups": counts["n_groups"],
                     "contrast_group_frac": counts["n_contrast_groups"] / float(counts["n_groups"]),
                     "did_jvp_project": did_proj,
+                    "inner_proj_count": int(rep.inner_proj_count),
+                    "active_witness_backwards": int(rep.active_witness_backwards),
+                    "proj_wall_sec": float(rep.proj_wall_sec),
+                    "feasible_verified": bool(rep.feasible_verified),
+                    "proj_status": rep.proj_status,
                     "cum_valid_rate": cum_valid / float(cum_total),
                     "cum_correct_rate": cum_correct / float(cum_total),
                     "cum_contrast_group_frac": cum_contrast / float(cum_groups),
-                    "cum_jvp_trigger_rate": cum_jvp_hits / float(step_idx),
+                    "cum_jvp_trigger_rate": cum_outer_triggers / float(step_idx),
                 }
             )
 
@@ -974,11 +994,15 @@ def run_seed(
                 ckpt["cum_sampler_valid_rate"] = cum_valid / float(cum_total)
                 ckpt["cum_sampler_correct_rate"] = cum_correct / float(cum_total)
                 ckpt["cum_sampler_contrast_frac"] = cum_contrast / float(cum_groups)
-                ckpt["cum_jvp_trigger_rate"] = cum_jvp_hits / float(step_idx)
+                ckpt["cum_jvp_trigger_rate"] = cum_outer_triggers / float(step_idx)
+                ckpt["cum_inner_proj_count"] = cum_inner_proj
+                ckpt["cum_active_witness_backwards"] = cum_active_bwd
+                ckpt["cum_proj_wall_sec"] = cum_proj_wall_sec
                 checkpoints.append(ckpt)
                 print(
                     f"  [{arm_name:<18} | seed={seed} | step {step_idx:>2}/{args.grpo_steps} | "
-                    f"PROJ={cum_jvp_hits}/{step_idx} | smpl_ctr={ckpt['cum_sampler_contrast_frac']*100:.1f}%] "
+                    f"out={cum_outer_triggers}/{step_idx} in={cum_inner_proj} bwd={cum_active_bwd} "
+                    f"proj_t={cum_proj_wall_sec:.1f}s] "
                     f"ce_d={ckpt['avg_ce_delta']:+.3f} (vnll={ckpt['avg_vnll_delta']:+.3f}, "
                     f"tail={ckpt['avg_tail_comp_delta']:+.3f}) | "
                     f"sst2={ckpt['sst2_acc']*100:.1f}% ag={ckpt['ag_news_acc']*100:.1f}% | "
@@ -1010,9 +1034,14 @@ def run_seed(
                 "n_contrast_groups": cum_contrast,
                 "n_groups": cum_groups,
                 "contrast_group_frac": cum_contrast / float(cum_groups),
-                "jvp_triggers": cum_jvp_hits,
+                "jvp_triggers": cum_outer_triggers,
                 "grpo_steps": args.grpo_steps,
-                "jvp_trigger_rate": cum_jvp_hits / float(args.grpo_steps),
+                "jvp_trigger_rate": cum_outer_triggers / float(args.grpo_steps),
+                "inner_proj_count": cum_inner_proj,
+                "inner_total_updates": args.grpo_steps * args.grpo_epochs,
+                "active_witness_backwards": cum_active_bwd,
+                "proj_wall_sec": cum_proj_wall_sec,
+                "all_feasible_verified": all_feasible_verified,
                 "per_step": step_diagnostics,
             },
             "checkpoints": checkpoints,
@@ -1024,7 +1053,7 @@ def run_seed(
 
 
 # ---------------------------------------------------------------------------
-# 4. Preregistered Paired Analysis, Crossing Analysis & Export
+# 4. Exact Rational Crossing Analysis, Paired Comparison & Export
 # ---------------------------------------------------------------------------
 
 
@@ -1040,13 +1069,38 @@ def _fmt_bytes(n_bytes: float) -> str:
     return f"{n_bytes / 1024:.2f} KB"
 
 
-def _analyze_reward_target(
+def checkpoint_exact_reward(ckpt: Dict[str, Any]) -> Fraction:
+    """Computes exact rational reward from integer counts (9*C + V) / (10*N)."""
+    if (
+        "boolq_eval_n_correct" in ckpt
+        and "boolq_eval_n_valid" in ckpt
+        and "boolq_eval_n" in ckpt
+    ):
+        return exact_boolq_reward_fraction(
+            int(ckpt["boolq_eval_n_correct"]),
+            int(ckpt["boolq_eval_n_valid"]),
+            int(ckpt["boolq_eval_n"]),
+        )
+    if "boolq_reward_exact_num" in ckpt and "boolq_reward_exact_den" in ckpt:
+        return Fraction(int(ckpt["boolq_reward_exact_num"]), int(ckpt["boolq_reward_exact_den"]))
+    return Fraction(str(ckpt["boolq_reward"]))
+
+
+def analyze_reward_target_exact(
     seeds: Sequence[int],
     unc_by_seed: Dict[int, Dict[str, Any]],
     ell_by_seed: Dict[int, Dict[str, Any]],
-    target: float,
-    tol: float,
+    target_str: str,
+    tol_str: str,
 ) -> Dict[str, Any]:
+    """
+    Preregistered first-crossing & reward-matched analyzer using exact Fraction
+    arithmetic on both the count-derived reward (9*C + V)/(10*N) and the decimal
+    strings for target and inclusive tolerance (e.g. Fraction("0.55"), Fraction("0.03")).
+    """
+    target_frac = Fraction(target_str)
+    tol_frac = Fraction(tol_str)
+
     rows: List[Dict[str, Any]] = []
     dual_seeds: List[int] = []
     matched_seeds: List[int] = []
@@ -1054,18 +1108,26 @@ def _analyze_reward_target(
     for seed in seeds:
         u_run = unc_by_seed[seed]
         e_run = ell_by_seed[seed]
-        u_base_r = float(u_run["baseline_step0"]["boolq_reward"])
-        u_hit = next((c for c in u_run["checkpoints"] if float(c["boolq_reward"]) >= target), None)
-        e_hit = next((c for c in e_run["checkpoints"] if float(c["boolq_reward"]) >= target), None)
+        u_base_frac = checkpoint_exact_reward(u_run["baseline_step0"])
+        u_hit = next(
+            (c for c in u_run["checkpoints"] if checkpoint_exact_reward(c) >= target_frac),
+            None,
+        )
+        e_hit = next(
+            (c for c in e_run["checkpoints"] if checkpoint_exact_reward(c) >= target_frac),
+            None,
+        )
 
         dual = (u_hit is not None) and (e_hit is not None)
-        abs_gap: Optional[float] = None
+        abs_gap_frac: Optional[Fraction] = None
         matched = False
         status = "neither_reached"
         if dual:
             dual_seeds.append(seed)
-            abs_gap = abs(float(e_hit["boolq_reward"]) - float(u_hit["boolq_reward"]))
-            matched = abs_gap <= tol
+            abs_gap_frac = abs(
+                checkpoint_exact_reward(e_hit) - checkpoint_exact_reward(u_hit)
+            )
+            matched = abs_gap_frac <= tol_frac
             if matched:
                 matched_seeds.append(seed)
                 status = "reward_matched"
@@ -1091,12 +1153,18 @@ def _analyze_reward_target(
         rows.append(
             {
                 "seed": seed,
-                "step0_baseline_reward": u_base_r,
-                "baseline_already_at_or_above_target": u_base_r >= target,
+                "step0_baseline_reward": float(u_base_frac),
+                "step0_baseline_reward_exact": f"{u_base_frac.numerator}/{u_base_frac.denominator}",
+                "baseline_already_at_or_above_target": u_base_frac >= target_frac,
                 "status": status,
                 "dual_crossing": dual,
                 "reward_matched": matched,
-                "abs_reward_gap": abs_gap,
+                "abs_reward_gap": float(abs_gap_frac) if abs_gap_frac is not None else None,
+                "abs_reward_gap_exact": (
+                    f"{abs_gap_frac.numerator}/{abs_gap_frac.denominator}"
+                    if abs_gap_frac is not None
+                    else None
+                ),
                 "unconstrained": u_hit,
                 "ellipsoid": e_hit,
                 "ce_delta_diff_ell_minus_unc": ce_diff,
@@ -1127,8 +1195,10 @@ def _analyze_reward_target(
         }
 
     return {
-        "target": target,
-        "tolerance": tol,
+        "target_str": target_str,
+        "target_exact": f"{target_frac.numerator}/{target_frac.denominator}",
+        "tolerance_str": tol_str,
+        "tolerance_exact": f"{tol_frac.numerator}/{tol_frac.denominator}",
         "n_dual_crossing": len(dual_seeds),
         "dual_crossing_seeds": dual_seeds,
         "n_reward_matched": len(matched_seeds),
@@ -1165,6 +1235,7 @@ def render_summary(
         ec_m, ec_s = _mean_std([r["boolq_eval_correct_rate"] * 100 for r in runs])
         mem_m = statistics.mean([r["max_bytes_per_task"] for r in runs])
         wall_m = statistics.mean([r["wall_sec"] for r in runs])
+        proj_t_m = statistics.mean([r["sampler_diagnostics"]["proj_wall_sec"] for r in runs])
 
         arm_summary[arm] = {
             "sst2_acc_pct": {"mean": s_m, "std": s_s},
@@ -1180,18 +1251,23 @@ def render_summary(
             "boolq_eval_correct_rate_pct": {"mean": ec_m, "std": ec_s},
             "max_bytes_per_task": int(round(mem_m)),
             "mean_wall_sec": wall_m,
+            "mean_proj_wall_sec": proj_t_m,
         }
 
     paired_per_seed: List[Dict[str, Any]] = []
     for seed in seeds:
         u = unc_by_seed[seed]
         e = ell_by_seed[seed]
+        u_r_frac = checkpoint_exact_reward(u)
+        e_r_frac = checkpoint_exact_reward(e)
+        r_diff_frac = e_r_frac - u_r_frac
         paired_per_seed.append(
             {
                 "seed": seed,
-                "unconstrained_reward": u["boolq_reward"],
-                "ellipsoid_reward": e["boolq_reward"],
-                "reward_diff_ell_minus_unc": e["boolq_reward"] - u["boolq_reward"],
+                "unconstrained_reward": float(u_r_frac),
+                "ellipsoid_reward": float(e_r_frac),
+                "reward_diff_ell_minus_unc": float(r_diff_frac),
+                "reward_diff_exact": f"{r_diff_frac.numerator}/{r_diff_frac.denominator}",
                 "unconstrained_ce_delta": u["avg_ce_delta"],
                 "ellipsoid_ce_delta": e["avg_ce_delta"],
                 "ce_delta_diff_ell_minus_unc": e["avg_ce_delta"] - u["avg_ce_delta"],
@@ -1231,28 +1307,28 @@ def render_summary(
     }
 
     target_analyses = {
-        f"{tgt:.2f}": _analyze_reward_target(
-            seeds, unc_by_seed, ell_by_seed, target=tgt, tol=args.match_tol
+        tgt_s: analyze_reward_target_exact(
+            seeds, unc_by_seed, ell_by_seed, target_str=tgt_s, tol_str=args.match_tol
         )
-        for tgt in args.reward_targets
+        for tgt_s in args.reward_targets
     }
 
     maj_base = unc_by_seed[seeds[0]]["baseline_step0"]["boolq_eval_majority_baseline"]
     n_eval_bq = unc_by_seed[seeds[0]]["baseline_step0"]["boolq_eval_n"]
     unc_wall = arm_summary["Unconstrained-GRPO"]["mean_wall_sec"]
     ell_wall = arm_summary["Ellipsoid-GRPO"]["mean_wall_sec"]
+    ell_proj_wall = arm_summary["Ellipsoid-GRPO"]["mean_proj_wall_sec"]
     wall_ratio = ell_wall / max(unc_wall, 1e-6)
 
     lines = [
         f"# Continual SFT -> Reference-Free Ellipsoid-GRPO ({args.model})",
         "",
-        f"- **Pipeline:** SFT (`sst2` -> `ag_news`) -> GRPO (`boolq`, `beta_KL = 0`)",
-        f"- **Projector:** `projection_mode={args.projection_mode}` | **Precision:** `base_dtype={resolved_dtype}` (`lora=fp32`), `tf32={tf32_active}`",
+        f"- **Pipeline:** SFT (`sst2` -> `ag_news`) -> GRPO (`boolq`, `beta_KL = 0`; SFT & RL both use `projection_mode={args.projection_mode}`)",
+        f"- **Precision:** `base_dtype={resolved_dtype}` (`lora=fp32`), `tf32={tf32_active}`",
         f"- **Seeds:** {seeds} | **SFT Steps:** {args.sft_steps} (`lr={args.sft_lr}`) | **GRPO Steps:** {args.grpo_steps} (`lr={args.rl_lr}`, `G={args.group_size}`, `T={args.temperature}`, `epochs={args.grpo_epochs}`)",
         f"- **Scheduled Checkpoints:** {eval_steps} | **BoolQ Eval Split:** `n={n_eval_bq}`, majority-class baseline `{maj_base*100:.1f}%`, eval `T={args.eval_temperature}`",
-        f"- **Reward Definition:** `+1.0` exact first-word match (`yes`/`no`), `+0.1` opposite valid `yes`/`no` format bonus, `0.0` off-format (`R = 0.9*C + 0.1*V`)",
-        f"- **MIZPAH:** `d_k={args.d_k}`, `V_k=minimal`, `eps_k={args.eps_k}`, `r_tan={args.tangent_rank}`; `did_jvp_project=True` records steps where post-step feasibility check exceeded `jvp_trigger_tol=1e-4` and projected/shortened the update",
-        f"- **Wall Time / Seed:** Unconstrained `{unc_wall:.1f} s` vs. Ellipsoid `{ell_wall:.1f} s` (`{wall_ratio:.2f}×`)",
+        f"- **Exact Reward & Threshold Arithmetic:** `R = Fraction(9*C + V, 10*N)`; targets `{args.reward_targets}` and inclusive tolerance `{args.match_tol}` parsed via exact decimal `Fraction(str)`",
+        f"- **Wall Time / Seed:** Unconstrained `{unc_wall:.1f} s` vs. Ellipsoid `{ell_wall:.1f} s` (`{wall_ratio:.2f}×`, of which synchronized projector time = `{ell_proj_wall:.1f} s`)",
         f"- **CE Decomposition:** `Prior CE Delta = Prior Verb NLL Delta + Prior Tail Comp Delta`, where `Tail Comp = softplus(z_tail - z_{{V_k}}) = -log p(V_k | x)`",
         "",
         f"## 1. Equal-Step Aggregate Summary (Step {args.grpo_steps})",
@@ -1305,10 +1381,10 @@ def render_summary(
     lines.extend(
         [
             "",
-            "## 3. Cumulative Training-Sampler Diagnostics (Summed Numerators / Denominators)",
+            "## 3. Cumulative Training-Sampler & Projector Attribution Diagnostics",
             "",
-            "| Seed | Arm | Sampled Valid Rate | Sampled Correct Rate | Contrast Groups (`max>min`) | `did_jvp_project` Trigger Rate |",
-            "|---:|---|---:|---:|---:|---:|",
+            "| Seed | Arm | Sampled Valid | Sampled Correct | Contrast Groups (`max>min`) | Outer Steps w/ Proj | Inner Proj Updates | Active Witness Bwds | Sync Proj Time | All Feas |",
+            "|---:|---|---:|---:|---:|---:|---:|---:|---:|---|",
         ]
     )
     for seed in seeds:
@@ -1321,20 +1397,24 @@ def render_summary(
                 f"| {seed} | {arm} | {sd['valid_answer_rate']*100:.2f}% ({sd['n_valid']}/{sd['n_total']}) | "
                 f"{sd['correct_answer_rate']*100:.2f}% ({sd['n_correct']}/{sd['n_total']}) | "
                 f"{sd['contrast_group_frac']*100:.2f}% ({sd['n_contrast_groups']}/{sd['n_groups']}) | "
-                f"{sd['jvp_trigger_rate']*100:.1f}% ({sd['jvp_triggers']}/{sd['grpo_steps']}) |"
+                f"{sd['jvp_triggers']}/{sd['grpo_steps']} | "
+                f"{sd['inner_proj_count']}/{sd['inner_total_updates']} | "
+                f"{sd['active_witness_backwards']} | "
+                f"{sd['proj_wall_sec']:.2f} s | "
+                f"{'Y' if sd['all_feasible_verified'] else 'N'} |"
             )
 
     lines.append("")
-    lines.append("## 4. First-Crossing Reward-Target Analyses")
+    lines.append("## 4. First-Crossing Reward-Target Analyses (Exact Rational Comparison)")
     for tgt_key, ta in target_analyses.items():
         lines.extend(
             [
                 "",
-                f"### Target Eval Reward >= {tgt_key} (Match Tolerance <= {ta['tolerance']:.2f})",
+                f"### Target Eval Reward >= {tgt_key} (Exact `{ta['target_exact']}`, Match Tolerance <= `{ta['tolerance_str']}` / `{ta['tolerance_exact']}`)",
                 f"- **Dual-crossing pairs:** {ta['n_dual_crossing']}/{len(seeds)} (seeds: {ta['dual_crossing_seeds']})",
                 f"- **Reward-matched pairs:** {ta['n_reward_matched']}/{len(seeds)} (seeds: {ta['reward_matched_seeds']})",
                 "",
-                "| Seed | Step-0 Rwd | Status | Unc Step / Rwd | Ell Step / Rwd | Abs Gap | Unc CE (Verb / Tail) | Ell CE (Verb / Tail) | CE Diff (E−U) |",
+                "| Seed | Step-0 Rwd | Status | Unc Step / Rwd | Ell Step / Rwd | Exact Gap | Unc CE (Verb / Tail) | Ell CE (Verb / Tail) | CE Diff (E−U) |",
                 "|---:|---:|---|---|---|---:|---|---|---:|",
             ]
         )
@@ -1343,7 +1423,11 @@ def render_summary(
             e_h = r["ellipsoid"]
             u_str = f"step {u_h['step']} ({u_h['boolq_reward']:.4f})" if u_h else "unreached"
             e_str = f"step {e_h['step']} ({e_h['boolq_reward']:.4f})" if e_h else "unreached"
-            gap_str = f"{r['abs_reward_gap']:.4f}" if r["abs_reward_gap"] is not None else "—"
+            gap_str = (
+                f"{r['abs_reward_gap']:.4f} ({r['abs_reward_gap_exact']})"
+                if r["abs_reward_gap"] is not None
+                else "—"
+            )
             u_ce = (
                 f"{u_h['avg_ce_delta']:+.4f} ({u_h['avg_vnll_delta']:+.4f} / {u_h['avg_tail_comp_delta']:+.4f})"
                 if u_h
@@ -1376,7 +1460,7 @@ def render_summary(
             )
         else:
             lines.append(
-                f"\nMatched-pair summary (0/{len(seeds)}): unavailable (no seed pair satisfied dual crossing within <= {ta['tolerance']:.2f})."
+                f"\nMatched-pair summary (0/{len(seeds)}): unavailable (no seed pair satisfied dual crossing within <= {ta['tolerance_str']})."
             )
 
     lines.extend(
@@ -1422,7 +1506,7 @@ def render_summary(
 def main() -> None:
     is_cpu = not torch.cuda.is_available()
     parser = argparse.ArgumentParser(
-        description="Continual SFT -> Reference-Free Ellipsoid-GRPO Benchmark (with Preregistered Checkpoints)"
+        description="Continual SFT -> Reference-Free Ellipsoid-GRPO Benchmark (Exact Rational Crossings)"
     )
     parser.add_argument("--model", type=str, default="HuggingFaceTB/SmolLM2-135M")
     parser.add_argument("--base-dtype", type=str, choices=["fp32", "bf16"], default="fp32")
@@ -1451,8 +1535,19 @@ def main() -> None:
         default=0,
         help="BoolQ test prompts evaluated per checkpoint (0 = all n_test examples).",
     )
-    parser.add_argument("--reward-targets", type=float, nargs="+", default=[0.55, 0.60])
-    parser.add_argument("--match-tol", type=float, default=0.03)
+    parser.add_argument(
+        "--reward-targets",
+        type=str,
+        nargs="+",
+        default=["0.55", "0.60"],
+        help="Exact decimal strings parsed via Fraction(s) for first-crossing targets.",
+    )
+    parser.add_argument(
+        "--match-tol",
+        type=str,
+        default="0.03",
+        help="Exact decimal string parsed via Fraction(s) for inclusive reward-match tolerance.",
+    )
     parser.add_argument("--max-len", type=int, default=64 if is_cpu else 192)
     parser.add_argument("--n-train", type=int, default=500)
     parser.add_argument("--n-val", type=int, default=64 if is_cpu else 128)
@@ -1465,9 +1560,13 @@ def main() -> None:
     parser.add_argument("--max-jvp-iters", type=int, default=1 if is_cpu else 2)
     parser.add_argument("--eps-k", type=float, default=0.35)
     parser.add_argument("--al-rho", type=float, default=10.0)
-    parser.add_argument("--out-json", type=str, default="results/hf_sft_then_grpo_qwen25_05b_stress_v12.json")
-    parser.add_argument("--out-md", type=str, default="results/hf_sft_then_grpo_qwen25_05b_stress_v12.md")
+    parser.add_argument("--out-json", type=str, default="results/hf_sft_then_grpo_out.json")
+    parser.add_argument("--out-md", type=str, default="results/hf_sft_then_grpo_out.md")
     args = parser.parse_args()
+
+    # Validate exact decimal strings eagerly
+    _ = [Fraction(s) for s in args.reward_targets]
+    _ = Fraction(args.match_tol)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     tf32_active = _configure_cuda_precision(device, enable_tf32=not args.no_tf32)
@@ -1476,7 +1575,8 @@ def main() -> None:
         f"Device={device} | Model={args.model} | proj={args.projection_mode} | "
         f"base_dtype={resolved_dtype} (lora=fp32) | tf32={tf32_active} | Seeds={args.seeds} | "
         f"sft_steps={args.sft_steps} | grpo_steps={args.grpo_steps} (eval_every={args.eval_every}) | "
-        f"rl_lr={args.rl_lr} | G={args.group_size} | T={args.temperature} | eps_k={args.eps_k}",
+        f"rl_lr={args.rl_lr} | G={args.group_size} | T={args.temperature} | "
+        f"targets={args.reward_targets} tol={args.match_tol}",
         flush=True,
     )
 
