@@ -2,16 +2,19 @@
 bench_projector_ab.py — Synchronized Same-Input Projector A/B Benchmark (v1.1 vs v1.2).
 
 Compares MIZPAH's two feasibility projectors on identical saved LoRA updates and
-identical sealed witnesses (SST-2 + AG News):
+identical sealed witnesses (SST-2 + AG News), with causal probe trimming and
+index_fill tail evaluation held fixed across both arms to isolate the projector:
   1. tangent_jvp    (v1.1: vmap(jvp) + SDPBackend.MATH + tangent Boyle-Dykstra)
   2. newton_dykstra (v1.2: native fused-SDPA reverse-mode Newton-Dykstra + bisection)
 
-Measures on identical inputs:
+Records on identical tentative updates:
   - Trigger-decision agreement at jvp_trigger_tol = 1e-4
-  - Exact post-step feasibility (max_k c_k <= 1e-4)
-  - Parameter step L2 distance and cosine similarity between projectors
+  - Worst actual witness violation before and after bisection safeguard
+  - Accepted bisection fraction & preserved proposed-step fraction
+  - Forward-only perpendicular curvature energy ||h_perp||_F^2 & radial lin. error
+  - Half-space QP KKT residuals (primal feasibility, dual nonneg, complementarity, stationarity)
   - Synchronized A100 CUDA wall time (ms) and peak GPU memory (MB), split by
-    untriggered feasibility checks vs. triggered projections
+    untriggered checks vs. triggered projections
 
 Usage:
     python bench_projector_ab.py --model Qwen/Qwen2.5-0.5B --seed 42 --max-len 192
@@ -93,6 +96,7 @@ def _run_single_mode_case(
 
     c_prop_vals = [float(c.item()) for c in c_prop_list]
     c_post_vals = [float(c.item()) for c in c_post_list]
+    diag = dict(trainer.last_proj_diag)
     return {
         "did_project": bool(did_proj),
         "c_prop": c_prop_vals,
@@ -104,6 +108,7 @@ def _run_single_mode_case(
         "proj_shift_norm": float(torch.linalg.vector_norm(step_from_prop).item()),
         "wall_ms": wall_ms,
         "peak_mem_mb": peak_mem_mb,
+        "diag": diag,
         "theta_post_flat": theta_post_flat,
     }
 
@@ -203,7 +208,6 @@ def main() -> None:
         if param.requires_grad and param.dtype != torch.float32:
             param.data = param.data.float()
 
-    # Stage 0 (SST-2) + Stage 1 (AG News) to create realistic post-SFT witnesses
     setup_trainer = _make_trainer(peft_model, pad_id, "newton_dykstra", args)
     gen_sft = torch.Generator().manual_seed(args.seed + 1000)
     witnesses_bytes: List[Tuple[str, bytes]] = []
@@ -244,7 +248,6 @@ def main() -> None:
             flush=True,
         )
 
-    # Snapshot exact feasible anchor and precompute identical BoolQ proposed updates
     with torch.no_grad():
         theta_old_flat = flatten_tensor_list([p.detach().float() for p in setup_trainer.lora_params])
 
@@ -287,7 +290,6 @@ def main() -> None:
             }
         )
 
-    # Warm up CUDA kernels for both modes on throwaway first & last cases before timing
     print("[Projector A/B] Running CUDA warm-up for tangent_jvp and newton_dykstra...", flush=True)
     for warm_case in (saved_cases[0], saved_cases[-1]):
         _ = _run_single_mode_case(
@@ -297,7 +299,6 @@ def main() -> None:
             trainer_nd, theta_old_flat, warm_case["theta_prop_flat"], warm_case["g_task_flat"], witnesses_bytes, device
         )
 
-    # Timed same-input A/B sweep
     rows: List[Dict[str, Any]] = []
     for case in saved_cases:
         res_jvp = _run_single_mode_case(
@@ -322,6 +323,8 @@ def main() -> None:
             )
             rel_diff = param_l2_diff / max(float(torch.linalg.vector_norm(d_jvp).item()), 1e-12)
 
+        dj = res_jvp["diag"]
+        dn = res_nd["diag"]
         row = {
             "case_idx": case["case_idx"],
             "scale": case["scale"],
@@ -332,11 +335,23 @@ def main() -> None:
             "nd_did_project": res_nd["did_project"],
             "trigger_agree": res_jvp["did_project"] == res_nd["did_project"],
             "jvp_max_c_post": res_jvp["max_c_post"],
+            "nd_pre_bisect_max_c": dn["pre_bisect_max_c"],
+            "nd_used_bisection": dn["used_bisection"],
+            "nd_bisect_frac": dn["bisect_frac"],
             "nd_max_c_post": res_nd["max_c_post"],
+            "nd_sqp_iters": dn["sqp_iters"],
             "jvp_feasible": res_jvp["feasible_at_tol"],
             "nd_feasible": res_nd["feasible_at_tol"],
-            "jvp_step_norm": res_jvp["step_norm_from_old"],
-            "nd_step_norm": res_nd["step_norm_from_old"],
+            "jvp_preserved_prop_frac": dj["preserved_prop_frac"],
+            "nd_preserved_prop_frac": dn["preserved_prop_frac"],
+            "jvp_delta_from_prop": dj["delta_from_prop_norm"],
+            "nd_delta_from_prop": dn["delta_from_prop_norm"],
+            "nd_max_perp_energy": dn["max_perp_energy"],
+            "nd_max_abs_radial_lin_err": dn["max_abs_radial_lin_err"],
+            "nd_qp_primal_feas_res": dn["qp_primal_feas_res"],
+            "nd_qp_dual_nonneg_res": dn["qp_dual_nonneg_res"],
+            "nd_qp_comp_res": dn["qp_comp_res"],
+            "nd_qp_stationarity_res": dn["qp_stationarity_res"],
             "param_l2_diff": param_l2_diff,
             "rel_step_diff": rel_diff,
             "step_cosine_sim": cos_sim,
@@ -348,12 +363,13 @@ def main() -> None:
         }
         rows.append(row)
         tag = "TRIG" if row["jvp_did_project"] else "SKIP"
+        bt_str = f"BT({row['nd_bisect_frac']:.3f})" if row["nd_used_bisection"] else "noBT"
         print(
             f"  [Case {row['case_idx']:02d} | {tag} | scale={row['scale']:.1e}] "
-            f"c_prop={row['max_c_prop']:+.4f} | c_post JVP={row['jvp_max_c_post']:+.5f} "
-            f"ND={row['nd_max_c_post']:+.5f} | cos={row['step_cosine_sim']:.4f} | "
-            f"time JVP={row['jvp_wall_ms']:.1f}ms ND={row['nd_wall_ms']:.1f}ms "
-            f"({row['speedup_x']:.1f}x) | mem JVP={row['jvp_peak_mem_mb']:.0f}MB ND={row['nd_peak_mem_mb']:.0f}MB",
+            f"c_prop={row['max_c_prop']:+.4f} | preBT={row['nd_pre_bisect_max_c']:+.5f} ({bt_str}) "
+            f"| c_post JVP={row['jvp_max_c_post']:+.5f} ND={row['nd_max_c_post']:+.5f} "
+            f"| pres JVP={row['jvp_preserved_prop_frac']:.3f} ND={row['nd_preserved_prop_frac']:.3f} "
+            f"| time JVP={row['jvp_wall_ms']:.1f}ms ND={row['nd_wall_ms']:.1f}ms ({row['speedup_x']:.1f}x)",
             flush=True,
         )
 
@@ -365,19 +381,26 @@ def main() -> None:
             return {"count": 0}
         j_ms = statistics.mean([r["jvp_wall_ms"] for r in subset])
         n_ms = statistics.mean([r["nd_wall_ms"] for r in subset])
+        kkt_feas = [r["nd_qp_primal_feas_res"] for r in subset if r["nd_qp_primal_feas_res"] is not None]
+        kkt_comp = [r["nd_qp_comp_res"] for r in subset if r["nd_qp_comp_res"] is not None]
+        kkt_stat = [r["nd_qp_stationarity_res"] for r in subset if r["nd_qp_stationarity_res"] is not None]
         return {
             "count": len(subset),
             "trigger_agree_count": sum(int(r["trigger_agree"]) for r in subset),
             "jvp_feasible_count": sum(int(r["jvp_feasible"]) for r in subset),
             "nd_feasible_count": sum(int(r["nd_feasible"]) for r in subset),
+            "nd_bisection_count": sum(int(r["nd_used_bisection"]) for r in subset),
             "mean_jvp_wall_ms": j_ms,
             "mean_nd_wall_ms": n_ms,
             "mean_speedup_x": j_ms / max(n_ms, 1e-6),
             "max_jvp_peak_mem_mb": max(r["jvp_peak_mem_mb"] for r in subset),
             "max_nd_peak_mem_mb": max(r["nd_peak_mem_mb"] for r in subset),
             "mean_step_cosine_sim": statistics.mean([r["step_cosine_sim"] for r in subset]),
-            "mean_jvp_max_c_post": statistics.mean([r["jvp_max_c_post"] for r in subset]),
-            "mean_nd_max_c_post": statistics.mean([r["nd_max_c_post"] for r in subset]),
+            "mean_jvp_preserved_prop_frac": statistics.mean([r["jvp_preserved_prop_frac"] for r in subset]),
+            "mean_nd_preserved_prop_frac": statistics.mean([r["nd_preserved_prop_frac"] for r in subset]),
+            "max_nd_qp_primal_feas_res": max(kkt_feas) if kkt_feas else None,
+            "max_nd_qp_comp_res": max(kkt_comp) if kkt_comp else None,
+            "max_nd_qp_stationarity_res": max(kkt_stat) if kkt_stat else None,
         }
 
     summary = {
@@ -391,43 +414,61 @@ def main() -> None:
         "",
         f"- **Device:** `{device}` | **Precision:** `base_dtype={resolved_dtype}`, `tf32={tf32_active}` | **Seed:** `{args.seed}` | **Trigger Tol:** `{args.jvp_trigger_tol}`",
         f"- **Witnesses:** " + ", ".join(f"`{name}` ({len(raw):,} B)" for name, raw in witnesses_bytes),
-        f"- **Isolation:** Pure `_post_step_jvp_project` on identical saved BoolQ proposed updates (`project_adamw_momentum=False`, fresh duals per case, synchronized CUDA timing after warm-up).",
+        f"- **Isolation:** Pure `_post_step_jvp_project` on identical saved BoolQ proposed updates (`project_adamw_momentum=False`, fresh duals per case, synchronized CUDA timing after warm-up). Causal probe trimming and `index_fill` tail evaluation are active in BOTH arms so timing isolates the projector.",
         "",
-        "## 1. Aggregate Timing, Memory & Feasibility Summary",
+        "## 1. Aggregate Timing, Memory, Feasibility & Preserved-Step Summary",
         "",
-        "| Regime | Count | Trigger Agree | JVP Feasible | ND Feasible | JVP Mean Time | ND Mean Time | Speedup | JVP Peak VRAM | ND Peak VRAM | Mean Step Cos |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Regime | Count | Trig Agree | JVP Feas | ND Feas | ND Bisect | JVP Time | ND Time | Speedup | JVP VRAM | ND VRAM | Preserved Frac (J/N) | Step Cos |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for label, key in (("Untriggered", "untriggered"), ("Triggered", "triggered"), ("All Cases", "all_cases")):
         a = summary[key]
         if a["count"] == 0:
-            md_lines.append(f"| **{label}** | 0 | — | — | — | — | — | — | — | — | — |")
+            md_lines.append(f"| **{label}** | 0 | — | — | — | — | — | — | — | — | — | — | — |")
         else:
             md_lines.append(
                 f"| **{label}** | {a['count']} | {a['trigger_agree_count']}/{a['count']} | "
                 f"{a['jvp_feasible_count']}/{a['count']} | {a['nd_feasible_count']}/{a['count']} | "
+                f"{a['nd_bisection_count']}/{a['count']} | "
                 f"{a['mean_jvp_wall_ms']:.1f} ms | {a['mean_nd_wall_ms']:.1f} ms | "
                 f"**{a['mean_speedup_x']:.1f}×** | "
                 f"{a['max_jvp_peak_mem_mb']:.0f} MB | {a['max_nd_peak_mem_mb']:.0f} MB | "
+                f"{a['mean_jvp_preserved_prop_frac']:.3f} / {a['mean_nd_preserved_prop_frac']:.3f} | "
                 f"{a['mean_step_cosine_sim']:.4f} |"
             )
+
+    t_agg = summary["triggered"]
+    if t_agg["count"] > 0 and t_agg["max_nd_qp_primal_feas_res"] is not None:
+        md_lines.extend(
+            [
+                "",
+                f"- **Max Half-Space QP KKT Residuals (triggered cases):** "
+                f"primal feasibility `{t_agg['max_nd_qp_primal_feas_res']:.2e}`, "
+                f"complementarity `{t_agg['max_nd_qp_comp_res']:.2e}`, "
+                f"primal stationarity (float32 cast) `{t_agg['max_nd_qp_stationarity_res']:.2e}`.",
+            ]
+        )
 
     md_lines.extend(
         [
             "",
-            "## 2. Per-Update Breakdown",
+            "## 2. Per-Update Breakdown (Safeguard, Curvature & Timing)",
             "",
-            "| Case | Scale | `max c_prop` | Trig (J/N) | `c_post` JVP | `c_post` ND | Step Cos | Rel Diff | JVP Time | ND Time | Speedup |",
-            "|---:|---:|---:|---|---:|---:|---:|---:|---:|---:|---:|",
+            "| Case | Scale | `c_prop` | ND Pre-BT `c` | BT Frac | `c_post` (J/N) | Preserved Frac (J/N) | `||h_perp||^2` | `|rad_err|` | Time JVP / ND | Speedup |",
+            "|---:|---:|---:|---:|---:|---|---|---:|---:|---|---:|",
         ]
     )
     for r in rows:
+        perp_s = f"{r['nd_max_perp_energy']:.2e}" if r["nd_max_perp_energy"] is not None else "—"
+        rad_s = f"{r['nd_max_abs_radial_lin_err']:.2e}" if r["nd_max_abs_radial_lin_err"] is not None else "—"
+        bt_s = f"{r['nd_bisect_frac']:.3f}*" if r["nd_used_bisection"] else "1.000"
         md_lines.append(
             f"| {r['case_idx']:02d} | {r['scale']:.1e} | {r['max_c_prop']:+.4f} | "
-            f"{'Y' if r['jvp_did_project'] else 'N'}/{'Y' if r['nd_did_project'] else 'N'} | "
-            f"{r['jvp_max_c_post']:+.5f} | {r['nd_max_c_post']:+.5f} | "
-            f"{r['step_cosine_sim']:.4f} | {r['rel_step_diff']:.4f} | "
-            f"{r['jvp_wall_ms']:.1f} ms | {r['nd_wall_ms']:.1f} ms | **{r['speedup_x']:.1f}×** |"
+            f"{r['nd_pre_bisect_max_c']:+.5f} | {bt_s} | "
+            f"{r['jvp_max_c_post']:+.5f} / {r['nd_max_c_post']:+.5f} | "
+            f"{r['jvp_preserved_prop_frac']:.3f} / {r['nd_preserved_prop_frac']:.3f} | "
+            f"{perp_s} | {rad_s} | {r['jvp_wall_ms']:.1f} / {r['nd_wall_ms']:.1f} ms | "
+            f"**{r['speedup_x']:.1f}×** |"
         )
 
     md_text = "\n".join(md_lines) + "\n"
