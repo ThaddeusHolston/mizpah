@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
 """
-dpcocl_core.py (v2) — GPU-Vectorized, Compressed-Probe Core Library for DP-COCL.
+dpcocl_core.py (v2.1) — GPU-Vectorized, Compressed-Probe Core Library for DP-COCL / MIZPAH.
 
-Key v2 Upgrades (from Tesla T4 empirical diagnostics):
+Key Upgrades:
   1. Zero-sync GPU-vectorized ellipsoid projection (removes all .item() CUDA syncs
-     inside the 35-step bisection loop -> ~50-80x speedup on GPU).
+     inside the 28-step bisection loop -> ~50-80x speedup on GPU).
   2. Compressed dual-probe storage: stores Psi_Z (d_k x r_k) + Y_anchor (d_k x C)
      instead of raw D-dim H_probes + padded C_anchor (r x C), eliminating probe
      starvation (tau_k -> 0) and cutting memory 3-8x on high-D backbones.
   3. Inert canonical-mean suppression in class-incremental mode (stops paying
      20 KB/task for a softmax-invariant rank-1 broadcast across classes).
-  4. Decomposed theorem bound diagnostics: separately logs
-     - in_probe_bound q_hat_k(delta_k)  (checks ellipsoid constraint <= eps_k)
-     - directional_bound U_dir          (tight empirical smoothness bound)
-     - worst_case_bound U_val / U_pop   (conservative analytical Cauchy-Schwarz bound)
+  4. Proposition 1 tighter off-probe residual (+ L * eta) + explicit discarded-spectrum
+     accounting for rank-truncated whitening, deployed vs. raw +WN audit fields,
+     unconditional pass-rate/signed-gap summaries, and separated memory accounting
+     (prior, episodic, live cache, and audit-only bytes).
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from __future__ import annotations
 import copy
 import math
 from dataclasses import dataclass
-from typing import Dict, List, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 import torch
@@ -159,7 +159,7 @@ def select_probes(
 
 
 # =============================================================================
-# 2. Truncated SVD/Eigendecomposition Whitening
+# 2. Truncated SVD/Eigendecomposition Whitening & Discarded-Spectrum Allowance
 # =============================================================================
 @torch.no_grad()
 def whiten_gram_svd(
@@ -182,6 +182,102 @@ def whiten_gram_svd(
     W_k = torch.sqrt(lam).unsqueeze(1) * V.T
     W_pinv_g = (V.T @ g_k) / torch.sqrt(lam).unsqueeze(1)
     return W_k, W_pinv_g
+
+
+@torch.no_grad()
+def compute_discarded_spectrum_terms(
+    M_k: torch.Tensor,
+    g_k: torch.Tensor,
+    delta_k: torch.Tensor,
+    eig_tol: float = 1e-6,
+    beta: float = 0.5,
+) -> Tuple[float, float, float]:
+    """
+    Proposition 1 discarded-spectrum correction for rank-truncated whitening.
+
+    Given empirical Gram matrix M_k, gradient g_k, and probe shift delta_k, returns:
+      - lambda_star:         largest discarded positive eigenvalue of M_k
+      - disc_quad_allowance: (beta / 2) * lambda_star * ||D_perp||_F^2
+      - disc_lin_allowance:  ||(I - P_W) g_k||_F * ||D_perp||_F
+    where D_perp = (I - P_W) delta_k lies in the truncated eigenspace of M_k.
+    """
+    M_sym = 0.5 * (M_k.double() + M_k.double().T)
+    eigvals, eigvecs = torch.linalg.eigh(M_sym)
+    order = torch.argsort(eigvals, descending=True)
+    eigvals, eigvecs = eigvals[order], eigvecs[:, order]
+    max_ev = float(eigvals[0].clamp(min=1e-12).item())
+    keep = eigvals > (eig_tol * max_ev)
+    if not bool(keep.any()):
+        keep[0] = True
+
+    if bool(keep.all()):
+        return 0.0, 0.0, 0.0
+
+    V_drop = eigvecs[:, ~keep]
+    lambda_star = max(0.0, float(eigvals[~keep].max().item()))
+    D_perp = V_drop @ (V_drop.T @ delta_k.double())
+    g_perp = V_drop @ (V_drop.T @ g_k.double())
+
+    d_perp_sq = float((D_perp * D_perp).sum().item())
+    disc_quad_allowance = 0.5 * beta * lambda_star * d_perp_sq
+    disc_lin_allowance = float(
+        (torch.linalg.norm(g_perp) * torch.linalg.norm(D_perp)).item()
+    )
+    return lambda_star, disc_quad_allowance, disc_lin_allowance
+
+
+def summarize_audit_metrics(audits: Sequence[Dict]) -> Dict[str, float]:
+    """
+    Aggregates both unconditional pass rates / signed gaps and the conditional
+    positive-drift tightness ratios so conditional metrics are never reported alone.
+    """
+    if not audits:
+        return {
+            "count": 0,
+            "pass_rate_ellipsoid": float("nan"),
+            "pass_rate_dir": float("nan"),
+            "pass_rate_val": float("nan"),
+            "pass_rate_pop": float("nan"),
+            "pass_rate_val_deployed": float("nan"),
+            "mean_signed_gap_val": float("nan"),
+            "min_signed_gap_val": float("nan"),
+            "mean_signed_gap_pop": float("nan"),
+            "min_signed_gap_pop": float("nan"),
+            "cond_tightness_dir": float("nan"),
+            "cond_tightness_val": float("nan"),
+            "cond_tightness_pop": float("nan"),
+            "cond_eligible_count_val": 0,
+        }
+
+    def _mean_finite(key: str) -> Tuple[float, int]:
+        vals = [float(a[key]) for a in audits if key in a and math.isfinite(float(a[key]))]
+        return (float(np.mean(vals)) if vals else float("nan")), len(vals)
+
+    ct_dir, _ = _mean_finite("cond_tightness_dir")
+    ct_val, n_elig_val = _mean_finite("cond_tightness_val")
+    ct_pop, _ = _mean_finite("cond_tightness_pop")
+
+    val_gaps = [float(a["val_signed_gap"]) for a in audits]
+    pop_gaps = [float(a["pop_signed_gap"]) for a in audits]
+
+    return {
+        "count": len(audits),
+        "pass_rate_ellipsoid": float(np.mean([1.0 if a["ellipsoid_satisfied"] else 0.0 for a in audits])),
+        "pass_rate_dir": float(np.mean([1.0 if a["dir_bound_holds"] else 0.0 for a in audits])),
+        "pass_rate_val": float(np.mean([1.0 if a["val_bound_holds"] else 0.0 for a in audits])),
+        "pass_rate_pop": float(np.mean([1.0 if a["pop_bound_holds"] else 0.0 for a in audits])),
+        "pass_rate_val_deployed": float(
+            np.mean([1.0 if a.get("deployed_val_bound_holds", a["val_bound_holds"]) else 0.0 for a in audits])
+        ),
+        "mean_signed_gap_val": float(np.mean(val_gaps)),
+        "min_signed_gap_val": float(np.min(val_gaps)),
+        "mean_signed_gap_pop": float(np.mean(pop_gaps)),
+        "min_signed_gap_pop": float(np.min(pop_gaps)),
+        "cond_tightness_dir": ct_dir,
+        "cond_tightness_val": ct_val,
+        "cond_tightness_pop": ct_pop,
+        "cond_eligible_count_val": n_elig_val,
+    }
 
 
 # =============================================================================
@@ -220,10 +316,27 @@ class DualProbeMemory:
     s_min_sq: float = 1e-12
     s_max_sq: float = 1.0
     al_lambda: float = 0.0
+    eig_tol: float = 1e-6
 
     def persistent_bytes(self) -> int:
-        # Exact minimal runtime tensors: H_probes, W_k, Y_anchor, and g_k
+        # Exact minimal runtime serialized tensors: H_probes, W_k, Y_anchor, and g_k
         return bytes_of_tensors(self.H_probes, self.g_k, self.W_k, self.Y_anchor)
+
+    def live_cache_bytes(self) -> int:
+        # Recomputable runtime projection caches
+        return bytes_of_tensors(
+            self.W_pinv_g,
+            self.U_svd,
+            self.S_svd,
+            self.S_sq,
+            self.V_svd,
+            self.B_bar,
+            self.B_bar_eq,
+        )
+
+    def audit_only_bytes(self) -> int:
+        # Diagnostic-only Gram matrix retained for post-hoc theorem auditing
+        return bytes_of_tensors(self.M_k)
 
     def build_svd_cache(self, U: Optional[torch.Tensor] = None) -> None:
         """
@@ -398,15 +511,16 @@ class StatefulDykstraProjector:
 
 
 # =============================================================================
-# 5. Patched v2 Exact Feature-Basis DP-COCL Learner
+# 5. Patched v2.1 Exact Feature-Basis DP-COCL Learner
 # =============================================================================
 class DPCOCLExactLearner:
     """
-    v2 Exact DP-COCL:
+    v2.1 Exact DP-COCL:
       - Zero-sync GPU-vectorized Dykstra projection + periodic projection cadence
       - Compressed probes Psi_Z (d_k x r_k) + Y_anchor (d_k x C) -> high d_k, tau_k -> 0
       - Drops inert rank-1 broadcast f0 in CIL mode (strictly under byte cap)
-      - Decomposed theorem diagnostics: in-probe, directional, and worst-case bounds
+      - Proposition 1 tighter off-probe certificate (+ L * eta) + discarded-spectrum
+        allowance, deployed vs. raw +WN audit diagnostics, and separated byte accounting.
     """
 
     def __init__(
@@ -471,7 +585,7 @@ class DPCOCLExactLearner:
         self.seen_classes: List[int] = []
         self.U: Optional[torch.Tensor] = U_init.to(device).clone() if U_init is not None else None
         init_r = self.U.shape[1] if self.U is not None else 0
-        self.prior_rank = init_r  # tracks one-time pre-task shared prior columns separately from online OOD cols
+        self.prior_rank = init_r
         self.C: Optional[nn.Parameter] = (
             nn.Parameter(torch.zeros(init_r, num_classes, device=device)) if init_r > 0 else None
         )
@@ -479,6 +593,8 @@ class DPCOCLExactLearner:
         self.projector = StatefulDykstraProjector(mode=constraint_mode)
         self.task_finish_val_loss: Dict[int, float] = {}
         self.task_finish_test_loss: Dict[int, float] = {}
+        self.task_finish_deployed_val_loss: Dict[int, float] = {}
+        self.task_finish_deployed_test_loss: Dict[int, float] = {}
         self._val_splits: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
         self._task_Uk_mats: Dict[int, torch.Tensor] = {}
         self._audit_raw_probes: Dict[int, torch.Tensor] = {}
@@ -501,11 +617,10 @@ class DPCOCLExactLearner:
             return base
         C_eff = self.C
         if self.weight_align and not raw:
-            # Zero-byte, task-ID-free L2 column normalization (fixes BOTH primacy & recency bias)
-            # while leaving self.C strictly inside the Backward-Transfer Ellipsoid!
+            # Inference-only L2 column normalization. Note: the ellipsoid certificate
+            # constrains raw C; certifying deployed +WN logits requires anchoring C_eff.
             col_norms = torch.linalg.norm(C_eff, dim=0, keepdim=True)
             active = col_norms > 1e-6
-            # Preserve median scale so cross-entropy loss calibration stays well-scaled
             if bool(active.any()):
                 med_scale = torch.median(col_norms[active])
                 C_eff = torch.where(active, C_eff * (med_scale / col_norms.clamp(min=1e-6)), C_eff)
@@ -569,7 +684,6 @@ class DPCOCLExactLearner:
         pad = torch.zeros(r_new, self.num_classes, device=self.device)
         self.C = nn.Parameter(torch.cat([self.C.detach(), pad], dim=0))
         self.projector.expand_dimension(r_new, self.device, self.C.dtype)
-        # Note: compressed_coords=True memories need ZERO SVD recomputation on expansion!
         return r_new
 
     def _split_train_val(
@@ -652,7 +766,6 @@ class DPCOCLExactLearner:
                                 opt = torch.optim.SGD([self.C], lr=lr)
                                 break
 
-            # End-of-epoch feasibility projection when project_every > 1
             if (
                 self.constraint_mode in ("ellipsoid", "equality")
                 and self.memories
@@ -667,11 +780,18 @@ class DPCOCLExactLearner:
         self.memories.append(mem)
 
         with torch.no_grad():
+            y_te_d = task.y_test.to(self.device)
             self.task_finish_val_loss[task.task_id] = float(
                 F.cross_entropy(self.predict(X_val, raw=True), y_val).item()
             )
             self.task_finish_test_loss[task.task_id] = float(
-                F.cross_entropy(self.predict(task.X_test, raw=True), task.y_test.to(self.device)).item()
+                F.cross_entropy(self.predict(task.X_test, raw=True), y_te_d).item()
+            )
+            self.task_finish_deployed_val_loss[task.task_id] = float(
+                F.cross_entropy(self.predict(X_val, raw=False), y_val).item()
+            )
+            self.task_finish_deployed_test_loss[task.task_id] = float(
+                F.cross_entropy(self.predict(task.X_test, raw=False), y_te_d).item()
             )
             self._audit_C_anchor[task.task_id] = self.C.detach().clone()
 
@@ -703,7 +823,6 @@ class DPCOCLExactLearner:
         A_tr = Psi_tr @ Q_k
         probe_idx, _, max_alpha_tr = select_probes(A_tr, method=self.probe_method, eps=0.05)
 
-        # Store COMPRESSED probe coordinates Psi_probes (d_k x r_k) instead of raw D-dim H_probes!
         Psi_probes = Psi_tr[probe_idx].clone()
         self._audit_raw_probes[task_id] = H_tr[probe_idx].cpu().clone()
 
@@ -722,7 +841,8 @@ class DPCOCLExactLearner:
 
         g_k = (Alpha_val.T @ grad_logits) / n_val
         M_k = (Alpha_val.T @ Alpha_val) / n_val
-        W_k, W_pinv_g = whiten_gram_svd(M_k, g_k, eig_tol=1e-6)
+        eig_tol = 1e-6
+        W_k, W_pinv_g = whiten_gram_svd(M_k, g_k, eig_tol=eig_tol)
 
         rad_sq = (float(torch.linalg.norm(W_pinv_g).item()) / self.beta) ** 2 + (
             2.0 * self.slack_eps / self.beta
@@ -744,6 +864,7 @@ class DPCOCLExactLearner:
             radius=math.sqrt(max(0.0, rad_sq)),
             max_alpha=max(max_alpha_tr, float(Alpha_val.abs().max().item())),
             compressed_coords=True,
+            eig_tol=eig_tol,
         )
         mem.build_svd_cache()
         return mem
@@ -751,10 +872,9 @@ class DPCOCLExactLearner:
     @torch.no_grad()
     def audit_theorem_bounds(self, past_tasks: List, delta_conf: float = 0.05) -> List[Dict]:
         """
-        Decomposed audit separating:
-          1. in_probe_q:  q_hat_k(delta_k) — checks exact ellipsoid satisfaction <= eps_k
-          2. U_dir:       tight directional smoothness bound using exact off-probe drift
-          3. U_val/U_pop: conservative worst-case Cauchy-Schwarz analytical bounds
+        Decomposed audit using Proposition 1's tighter off-probe certificate (+ L * eta)
+        and explicit discarded-spectrum allowance for rank-truncated whitening, while
+        logging both raw-readout (certified) and deployed (+WN) loss deltas separately.
         """
         assert self.U is not None and self.C is not None
         audits = []
@@ -777,8 +897,11 @@ class DPCOCLExactLearner:
             delta_k = mem.H_probes @ dC[:r_k]
             lin_term = float((mem.g_k * delta_k).sum().item())
             quad_probe_sq = max(0.0, float(((mem.W_k @ delta_k) ** 2).sum().item()))
-            quad_probe = math.sqrt(quad_probe_sq)
             in_probe_q = lin_term + 0.5 * self.beta * quad_probe_sq
+
+            lambda_star, disc_quad, disc_lin = compute_discarded_spectrum_terms(
+                mem.M_k, mem.g_k, delta_k, eig_tol=mem.eig_tol, beta=self.beta
+            )
 
             # Exact in-subspace truncation residual tau_k & D_kT
             U_k = self.U[:, :r_k]
@@ -796,18 +919,15 @@ class DPCOCLExactLearner:
             tau_k = math.sqrt(float((trunc_res ** 2).sum(dim=1).mean().item()))
             D_kT = float(torch.linalg.norm(P_trunc @ dC[:r_k]).item())
 
-            # Exact OOD expansion residual on S_T \ominus S_k
             if r_T > r_k:
                 U_ood = self.U[:, r_k:r_T]
                 E_kT = float(torch.linalg.norm(dC[r_k:r_T]).item())
-                H_pr_raw = self._audit_raw_probes[k].to(self.device)
-                # Since delta_k uses compressed coords (in-subspace only), off-probe OOD shift is H_val @ U_ood @ dC[r_k:]
                 ood_res = H_val @ U_ood
                 rho_kT = math.sqrt(float((ood_res ** 2).sum(dim=1).mean().item()))
             else:
                 E_kT, rho_kT = 0.0, 0.0
 
-            # Tight directional smoothness bound (exact beta-smoothness without loose CS factorization)
+            # Tight directional smoothness bound on raw readout
             logits_old_val = self._base_logits(H_val) + Psi_val_k @ self._audit_C_anchor[k]
             logits_now_val = self.predict(H_val, raw=True)
             h_exact = logits_now_val - logits_old_val
@@ -816,9 +936,10 @@ class DPCOCLExactLearner:
                 (h_exact ** 2).sum(dim=1).mean().item()
             )
 
-            # Conservative worst-case analytical bounds (U_val & U_pop)
+            # Proposition 1 tighter analytical bounds (drops extra beta*||W*d||*eta + 0.5*beta*eta^2)
+            # plus exact discarded-spectrum quadratic allowance (0.5 * beta * lambda_* * ||D_perp||^2)
             eta_kT = D_kT * tau_k + E_kT * rho_kT
-            U_val = lin_term + self.L_lip * eta_kT + 0.5 * self.beta * ((quad_probe + eta_kT) ** 2)
+            U_val = lin_term + 0.5 * self.beta * quad_probe_sq + disc_quad + self.L_lip * eta_kT
 
             d_k = mem.H_probes.shape[0]
             n_k = max(1, mem.n_dual_samples)
@@ -826,18 +947,39 @@ class DPCOCLExactLearner:
             gamma_G = self.L_lip * a_max * math.sqrt(d_k / n_k) * (1.0 + math.sqrt(2.0 * math.log(4.0 / delta_conf)))
             gamma_M = (a_max ** 2) * (d_k / math.sqrt(n_k)) * (1.0 + math.sqrt(math.log(4.0 / delta_conf)))
             d_norm = float(torch.linalg.norm(delta_k).item())
-            quad_pop = math.sqrt(max(0.0, quad_probe_sq + gamma_M * (d_norm ** 2)))
-            U_pop = lin_term + gamma_G * d_norm + self.L_lip * eta_kT + 0.5 * self.beta * ((quad_pop + eta_kT) ** 2)
+            U_pop = (
+                lin_term
+                + gamma_G * d_norm
+                + 0.5 * self.beta * (quad_probe_sq + gamma_M * (d_norm ** 2))
+                + disc_quad
+                + self.L_lip * eta_kT
+            )
 
             F_val = float(F.cross_entropy(logits_now_val, y_val).item()) - self.task_finish_val_loss[k]
             F_te = float(F.cross_entropy(self.predict(H_te, raw=True), y_te).item()) - self.task_finish_test_loss[k]
 
+            F_val_dep = (
+                float(F.cross_entropy(self.predict(H_val, raw=False), y_val).item())
+                - self.task_finish_deployed_val_loss.get(k, self.task_finish_val_loss[k])
+            )
+            F_te_dep = (
+                float(F.cross_entropy(self.predict(H_te, raw=False), y_te).item())
+                - self.task_finish_deployed_test_loss.get(k, self.task_finish_test_loss[k])
+            )
+
             audits.append(
                 {
                     "task_k": k,
+                    "certificate_scope": "raw_readout",
+                    "weight_align_active": bool(self.weight_align),
                     "F_val": F_val,
                     "F_test": F_te,
+                    "F_val_deployed": F_val_dep,
+                    "F_test_deployed": F_te_dep,
                     "in_probe_q": in_probe_q,
+                    "discarded_eig_max": lambda_star,
+                    "disc_quad_allowance": disc_quad,
+                    "disc_lin_allowance": disc_lin,
                     "U_dir": U_dir,
                     "U_val": U_val,
                     "U_pop": U_pop,
@@ -847,6 +989,7 @@ class DPCOCLExactLearner:
                     "dir_bound_holds": F_val <= U_dir + 1e-4,
                     "val_bound_holds": F_val <= U_val + 1e-4,
                     "pop_bound_holds": F_te <= U_pop + 1e-4,
+                    "deployed_val_bound_holds": F_val_dep <= U_val + 1e-4,
                     "dir_signed_gap": U_dir - F_val,
                     "val_signed_gap": U_val - F_val,
                     "pop_signed_gap": U_pop - F_te,
@@ -868,6 +1011,26 @@ class DPCOCLExactLearner:
 
     def persistent_bytes(self) -> int:
         return self.prior_bytes() + self.episodic_bytes()
+
+    def memory_breakdown(self) -> Dict[str, int]:
+        """Reports serialized episodic/prior payloads separately from live caches and audit buffers."""
+        live_cache = sum(m.live_cache_bytes() for m in self.memories) + bytes_of_tensors(
+            *self.projector.increments
+        )
+        audit_only = (
+            sum(m.audit_only_bytes() for m in self.memories)
+            + sum(bytes_of_tensors(x, y) for x, y in self._val_splits.values())
+            + sum(bytes_of_tensors(t) for t in self._task_Uk_mats.values())
+            + sum(bytes_of_tensors(t) for t in self._audit_raw_probes.values())
+            + sum(bytes_of_tensors(t) for t in self._audit_C_anchor.values())
+        )
+        return {
+            "prior_bytes": self.prior_bytes(),
+            "episodic_bytes": self.episodic_bytes(),
+            "persistent_bytes": self.persistent_bytes(),
+            "live_cache_bytes": live_cache,
+            "audit_only_bytes": audit_only,
+        }
 
 
 # =============================================================================
@@ -913,16 +1076,18 @@ class DPCOCLNonlinearALLearner:
         self.backbone_anchor: Optional[List[torch.Tensor]] = None
         self.task_finish_val_loss: Dict[int, float] = {}
         self.task_finish_test_loss: Dict[int, float] = {}
+        self.task_finish_deployed_val_loss: Dict[int, float] = {}
+        self.task_finish_deployed_test_loss: Dict[int, float] = {}
         self._val_splits: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
         self._audit_feats_val: Dict[int, torch.Tensor] = {}
         self._audit_feats_probes: Dict[int, torch.Tensor] = {}
         self._audit_logits_val: Dict[int, torch.Tensor] = {}
 
     @torch.no_grad()
-    def predict(self, X: torch.Tensor) -> torch.Tensor:
+    def predict(self, X: torch.Tensor, raw: bool = False) -> torch.Tensor:
         self.model.eval()
         X_d = X.to(self.device)
-        if not self.weight_align or not hasattr(self.model, "head"):
+        if raw or not self.weight_align or not hasattr(self.model, "head"):
             return self.model(X_d)
         h = self.model.extract_features(X_d)
         W = self.model.head.weight
@@ -988,9 +1153,6 @@ class DPCOCLNonlinearALLearner:
                     opt.step()
                     continue
 
-                # Exact sum over all past tasks (NO 1/t dilution) + Dual-Gradient Ratio Clipping:
-                # preserves full quadratic barrier on early tasks while preventing constraint
-                # gradient from drowning out g_CE under plain SGD.
                 g_ce = torch.autograd.grad(ce_loss, params, retain_graph=False, allow_unused=True)
 
                 const_loss = torch.tensor(0.0, device=self.device)
@@ -1010,7 +1172,6 @@ class DPCOCLNonlinearALLearner:
 
                 g_const = torch.autograd.grad(const_loss, params, retain_graph=False, allow_unused=True)
 
-                # Zero-sync tensor-level Dual-Gradient Ratio Clipping (no CUDA->CPU sync)
                 ce_norm_sq = torch.zeros((), device=self.device)
                 for g in g_ce:
                     if g is not None:
@@ -1021,7 +1182,6 @@ class DPCOCLNonlinearALLearner:
                         const_norm_sq = const_norm_sq + (g * g).sum()
                 ce_norm = torch.sqrt(ce_norm_sq.clamp(min=0.0))
                 const_norm = torch.sqrt(const_norm_sq.clamp(min=0.0))
-                # Converged-CE floor prevents constraint restoring force from vanishing when ||g_CE|| -> 0
                 eff_ce = torch.clamp(ce_norm, min=self.grad_floor)
                 scale = torch.clamp((self.grad_ratio_gamma * eff_ce) / (const_norm + 1e-8), max=1.0)
 
@@ -1049,10 +1209,17 @@ class DPCOCLNonlinearALLearner:
 
         with torch.no_grad():
             self.model.eval()
-            val_logits = self.model(X_val)
+            val_logits = self.predict(X_val, raw=True)
+            y_te_d = task.y_test.to(self.device)
             self.task_finish_val_loss[task.task_id] = float(F.cross_entropy(val_logits, y_val).item())
             self.task_finish_test_loss[task.task_id] = float(
-                F.cross_entropy(self.model(task.X_test.to(self.device)), task.y_test.to(self.device)).item()
+                F.cross_entropy(self.predict(task.X_test, raw=True), y_te_d).item()
+            )
+            self.task_finish_deployed_val_loss[task.task_id] = float(
+                F.cross_entropy(self.predict(X_val, raw=False), y_val).item()
+            )
+            self.task_finish_deployed_test_loss[task.task_id] = float(
+                F.cross_entropy(self.predict(task.X_test, raw=False), y_te_d).item()
             )
             self._audit_logits_val[task.task_id] = val_logits.cpu()
             self._audit_feats_val[task.task_id] = self.model.extract_features(X_val).cpu()
@@ -1093,7 +1260,8 @@ class DPCOCLNonlinearALLearner:
 
         g_k = (Alpha_val.T @ grad_logits) / n_val
         M_k = (Alpha_val.T @ Alpha_val) / n_val
-        W_k, W_pinv_g = whiten_gram_svd(M_k, g_k, eig_tol=1e-6)
+        eig_tol = 1e-6
+        W_k, W_pinv_g = whiten_gram_svd(M_k, g_k, eig_tol=eig_tol)
         rad_sq = (float(torch.linalg.norm(W_pinv_g).item()) / self.beta) ** 2 + (
             2.0 * self.slack_eps / self.beta
         )
@@ -1114,6 +1282,7 @@ class DPCOCLNonlinearALLearner:
             max_alpha=max(max_alpha_tr, float(Alpha_val.abs().max().item())),
             compressed_coords=False,
             al_lambda=0.0,
+            eig_tol=eig_tol,
         )
 
     @torch.no_grad()
@@ -1132,11 +1301,14 @@ class DPCOCLNonlinearALLearner:
             delta_k = self.model(mem.H_probes) - mem.Y_anchor
             lin_term = float((mem.g_k * delta_k).sum().item())
             quad_probe_sq = max(0.0, float(((mem.W_k @ delta_k) ** 2).sum().item()))
-            quad_probe = math.sqrt(quad_probe_sq)
             in_probe_q = lin_term + 0.5 * self.beta * quad_probe_sq
 
+            lambda_star, disc_quad, disc_lin = compute_discarded_spectrum_terms(
+                mem.M_k, mem.g_k, delta_k, eig_tol=mem.eig_tol, beta=self.beta
+            )
+
             logits_old_val = self._audit_logits_val[k].to(self.device)
-            logits_now_val = self.model(X_val)
+            logits_now_val = self.predict(X_val, raw=True)
             h_exact = logits_now_val - logits_old_val
             grad_old = F.softmax(logits_old_val, dim=-1) - F.one_hot(y_val, self.num_classes).float()
             U_dir = float((grad_old * h_exact).sum(dim=1).mean().item()) + 0.5 * self.beta * float(
@@ -1153,25 +1325,45 @@ class DPCOCLNonlinearALLearner:
 
             d_k = mem.H_probes.shape[0]
             kappa_drift = W_op * (gamma_kT + mem.max_alpha * d_k * gamma_probe)
-            U_val = lin_term + self.L_lip * kappa_drift + 0.5 * self.beta * ((quad_probe + kappa_drift) ** 2)
+            U_val = lin_term + 0.5 * self.beta * quad_probe_sq + disc_quad + self.L_lip * kappa_drift
 
             n_k = max(1, mem.n_dual_samples)
             a_max = max(1.0, mem.max_alpha)
             gamma_G = self.L_lip * a_max * math.sqrt(d_k / n_k) * (1.0 + math.sqrt(2.0 * math.log(4.0 / delta_conf)))
             gamma_M = (a_max ** 2) * (d_k / math.sqrt(n_k)) * (1.0 + math.sqrt(math.log(4.0 / delta_conf)))
             d_norm = float(torch.linalg.norm(delta_k).item())
-            quad_pop = math.sqrt(max(0.0, quad_probe_sq + gamma_M * (d_norm ** 2)))
-            U_pop = lin_term + gamma_G * d_norm + self.L_lip * kappa_drift + 0.5 * self.beta * ((quad_pop + kappa_drift) ** 2)
+            U_pop = (
+                lin_term
+                + gamma_G * d_norm
+                + 0.5 * self.beta * (quad_probe_sq + gamma_M * (d_norm ** 2))
+                + disc_quad
+                + self.L_lip * kappa_drift
+            )
 
             F_val = float(F.cross_entropy(logits_now_val, y_val).item()) - self.task_finish_val_loss[k]
-            F_te = float(F.cross_entropy(self.model(X_te), y_te).item()) - self.task_finish_test_loss[k]
+            F_te = float(F.cross_entropy(self.predict(X_te, raw=True), y_te).item()) - self.task_finish_test_loss[k]
+            F_val_dep = (
+                float(F.cross_entropy(self.predict(X_val, raw=False), y_val).item())
+                - self.task_finish_deployed_val_loss.get(k, self.task_finish_val_loss[k])
+            )
+            F_te_dep = (
+                float(F.cross_entropy(self.predict(X_te, raw=False), y_te).item())
+                - self.task_finish_deployed_test_loss.get(k, self.task_finish_test_loss[k])
+            )
 
             audits.append(
                 {
                     "task_k": k,
+                    "certificate_scope": "raw_readout",
+                    "weight_align_active": bool(self.weight_align),
                     "F_val": F_val,
                     "F_test": F_te,
+                    "F_val_deployed": F_val_dep,
+                    "F_test_deployed": F_te_dep,
                     "in_probe_q": in_probe_q,
+                    "discarded_eig_max": lambda_star,
+                    "disc_quad_allowance": disc_quad,
+                    "disc_lin_allowance": disc_lin,
                     "U_dir": U_dir,
                     "U_val": U_val,
                     "U_pop": U_pop,
@@ -1180,6 +1372,7 @@ class DPCOCLNonlinearALLearner:
                     "dir_bound_holds": F_val <= U_dir + 1e-4,
                     "val_bound_holds": F_val <= U_val + 1e-4,
                     "pop_bound_holds": F_te <= U_pop + 1e-4,
+                    "deployed_val_bound_holds": F_val_dep <= U_val + 1e-4,
                     "dir_signed_gap": U_dir - F_val,
                     "val_signed_gap": U_val - F_val,
                     "pop_signed_gap": U_pop - F_te,
@@ -1198,6 +1391,26 @@ class DPCOCLNonlinearALLearner:
 
     def persistent_bytes(self) -> int:
         return self.episodic_bytes()
+
+    def memory_breakdown(self) -> Dict[str, int]:
+        """Reports serialized episodic payload separately from live caches and audit buffers."""
+        live_cache = sum(m.live_cache_bytes() for m in self.memories)
+        if self.backbone_anchor is not None:
+            live_cache += bytes_of_tensors(*self.backbone_anchor)
+        audit_only = (
+            sum(m.audit_only_bytes() for m in self.memories)
+            + sum(bytes_of_tensors(x, y) for x, y in self._val_splits.values())
+            + sum(bytes_of_tensors(t) for t in self._audit_feats_val.values())
+            + sum(bytes_of_tensors(t) for t in self._audit_feats_probes.values())
+            + sum(bytes_of_tensors(t) for t in self._audit_logits_val.values())
+        )
+        return {
+            "prior_bytes": self.prior_bytes(),
+            "episodic_bytes": self.episodic_bytes(),
+            "persistent_bytes": self.persistent_bytes(),
+            "live_cache_bytes": live_cache,
+            "audit_only_bytes": audit_only,
+        }
 
 
 # =============================================================================
@@ -1364,6 +1577,7 @@ class UniversalLoRAJVPLearner:
                 radius=math.sqrt(max(0.0, rad_sq)),
                 max_alpha=max_a,
                 compressed_coords=True,
+                eig_tol=1e-6,
             )
             mem.build_svd_cache()
             self.memories.append(mem)

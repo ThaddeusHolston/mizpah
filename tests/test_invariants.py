@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Deterministic Theorem & Fairness Invariant Unit Tests for DP-COCL.
+Deterministic Theorem & Fairness Invariant Unit Tests for DP-COCL / MIZPAH.
 
 Run via:
     pytest -v tests/test_invariants.py
@@ -27,7 +27,9 @@ from dpcocl_core import (
     DPCOCLExactLearner,
     DualProbeMemory,
     StatefulDykstraProjector,
+    compute_discarded_spectrum_terms,
     select_probes,
+    summarize_audit_metrics,
     whiten_gram_svd,
 )
 
@@ -157,7 +159,7 @@ def test_6_gpm_post_step_delta_orthogonality_sgd_and_adam() -> None:
 
 
 def test_7_weight_normalized_readout_invariance_and_byte_accounting() -> None:
-    """+WN readout leaves constrained C untouched inside ellipsoid & separates Prior1x vs Episodic bytes."""
+    """Raw readout C stays invariant inside ellipsoid under +WN & separates Prior1x vs Episodic bytes."""
     torch.manual_seed(0)
     U0, _ = torch.linalg.qr(torch.randn(16, 8))
     X0_tr, y0_tr = torch.randn(120, 8) @ U0.T, torch.randint(0, 4, (120,))
@@ -185,6 +187,154 @@ def test_7_weight_normalized_readout_invariance_and_byte_accounting() -> None:
     assert wn_learner.prior_bytes() == 16 * 8 * 4
 
 
+def test_8_prop1_tighter_residual_and_discarded_spectrum() -> None:
+    """Proposition 1: +L*eta residual bound and discarded-spectrum correction on truncated whitening."""
+    beta, L_ce = 0.5, math.sqrt(2.0)
+    gen = torch.Generator().manual_seed(2026)
+
+    for _ in range(200):
+        A = torch.randn((30, 6), generator=gen, dtype=torch.float64)
+        A[:, -2:] *= 0.05  # small positive eigenvalues eligible for truncation
+        Z0 = torch.randn((30, 5), generator=gen, dtype=torch.float64)
+        y = torch.randint(0, 5, (30,), generator=gen, dtype=torch.long)
+        Delta = 0.25 * torch.randn((6, 5), generator=gen, dtype=torch.float64)
+        E = 0.05 * torch.randn((30, 5), generator=gen, dtype=torch.float64)
+
+        F_obs = float((F.cross_entropy(Z0 + A @ Delta + E, y) - F.cross_entropy(Z0, y)).item())
+        grad0 = F.softmax(Z0, dim=-1) - F.one_hot(y, num_classes=5).double()
+        g = (A.T @ grad0) / 30.0
+        M = (A.T @ A) / 30.0
+        eta = float(torch.linalg.vector_norm(E, dim=-1).mean().item())
+
+        eig_tol = 0.05
+        W_k, W_pinv_g = whiten_gram_svd(M, g, eig_tol=eig_tol)
+        _, disc_quad, disc_lin = compute_discarded_spectrum_terms(
+            M, g, Delta, eig_tol=eig_tol, beta=beta
+        )
+
+        # Full-g evaluation needs only disc_quad; projected-g completed-square needs disc_lin + disc_quad
+        quad_ret = float(((W_k @ Delta) ** 2).sum().item())
+        bound_full_g = float((g * Delta).sum().item()) + 0.5 * beta * quad_ret + disc_quad + L_ce * eta
+        bound_proj_g = (
+            0.5 * beta * float(((W_k @ Delta + W_pinv_g / beta) ** 2).sum().item())
+            - (0.5 / beta) * float((W_pinv_g ** 2).sum().item())
+            + disc_lin
+            + disc_quad
+            + L_ce * eta
+        )
+        assert F_obs <= bound_full_g + 1e-12
+        assert F_obs <= bound_proj_g + 1e-12
+
+    # Adversarial discarded-eigenspace drift: uncorrected truncated bound fails, corrected holds
+    A_adv = torch.tensor([[1.0, 0.02], [1.0, -0.02]], dtype=torch.float64)
+    Z0_adv = torch.zeros((2, 2), dtype=torch.float64)
+    y_adv = torch.tensor([0, 1], dtype=torch.long)
+    M_adv = (A_adv.T @ A_adv) / 2.0
+    g_adv = (A_adv.T @ (F.softmax(Z0_adv, dim=-1) - F.one_hot(y_adv, 2).double())) / 2.0
+
+    eig_tol_adv = 1e-2  # drops eigenvalue 0.0004 < 0.01 * 1.0
+    W_adv, W_pinv_g_adv = whiten_gram_svd(M_adv, g_adv, eig_tol=eig_tol_adv)
+    Delta_drop = torch.tensor([[0.0, 0.0], [10.0, -10.0]], dtype=torch.float64)
+    # Orient strictly along +g_adv in the discarded direction to increase loss
+    if float((g_adv * Delta_drop).sum().item()) < 0.0:
+        Delta_drop = -Delta_drop
+
+    F_adv = float((F.cross_entropy(Z0_adv + A_adv @ Delta_drop, y_adv) - F.cross_entropy(Z0_adv, y_adv)).item())
+    uncorrected_proj = (
+        0.5 * beta * float(((W_adv @ Delta_drop + W_pinv_g_adv / beta) ** 2).sum().item())
+        - (0.5 / beta) * float((W_pinv_g_adv ** 2).sum().item())
+    )
+    lam_star, disc_q, disc_l = compute_discarded_spectrum_terms(
+        M_adv, g_adv, Delta_drop, eig_tol=eig_tol_adv, beta=beta
+    )
+    assert lam_star > 0.0
+    assert F_adv > uncorrected_proj + 1e-3
+    assert F_adv <= uncorrected_proj + disc_l + disc_q + 1e-12
+
+
+def test_9_wn_counterexample_raw_vs_deployed_certificate() -> None:
+    """Exact 2-class +WN counterexample directly on DPCOCLExactLearner(weight_align=True)."""
+    learner = DPCOCLExactLearner(
+        in_dim=2,
+        num_classes=2,
+        device=torch.device("cpu"),
+        max_probes_per_task=2,
+        U_init=torch.eye(2, dtype=torch.float64),
+        slack_eps=0.0,
+        allow_expansion=False,
+        weight_align=True,
+    )
+    x = torch.tensor([[1.0, 0.0]], dtype=torch.float64)
+    y = torch.tensor([0], dtype=torch.long)
+
+    with torch.no_grad():
+        learner.C = torch.nn.Parameter(
+            torch.tensor([[2.0, 1.0], [0.0, math.sqrt(3.0)]], dtype=torch.float64)
+        )
+        raw_old = learner.predict(x, raw=True)
+        dep_old = learner.predict(x, raw=False)
+        loss_dep_old = float(F.cross_entropy(dep_old, y).item())
+
+        # Perturb column 0 strictly along orthogonal row [0, 1]: raw logits stay (2, 1)
+        learner.C.copy_(
+            torch.tensor([[2.0, 1.0], [math.sqrt(60.0), math.sqrt(3.0)]], dtype=torch.float64)
+        )
+        raw_new = learner.predict(x, raw=True)
+        dep_new = learner.predict(x, raw=False)
+        loss_dep_new = float(F.cross_entropy(dep_new, y).item())
+
+    # Raw logits are unchanged while deployed +WN flips argmax (0 -> 1) and raises loss 0.3133 -> 0.9741
+    assert torch.allclose(raw_old, raw_new, atol=1e-12)
+    assert int(dep_old.argmax(dim=-1).item()) == 0
+    assert int(dep_new.argmax(dim=-1).item()) == 1
+    assert abs(loss_dep_old - 0.313262) < 1e-5
+    assert abs(loss_dep_new - 0.974077) < 1e-5
+
+    # Deployed-logit quadratic certificate bounds the actual deployed jump
+    wn_shift = dep_new - dep_old
+    grad_dep = F.softmax(dep_old, dim=-1) - F.one_hot(y, num_classes=2).double()
+    q_deployed = float((grad_dep * wn_shift).sum().item() + 0.25 * wn_shift.square().sum().item())
+    assert q_deployed >= (loss_dep_new - loss_dep_old) > 0.65
+
+
+def test_10_unconditional_audit_summary_and_memory_breakdown() -> None:
+    """Verifies unconditional pass rates/signed gaps and separated memory accounting."""
+    torch.manual_seed(0)
+    U0, _ = torch.linalg.qr(torch.randn(16, 8))
+    t0 = TaskSplit(0, torch.randn(80, 8) @ U0.T, torch.randint(0, 4, (80,)), torch.randn(32, 8) @ U0.T, torch.randint(0, 4, (32,)), [0, 1, 2, 3])
+    t1 = TaskSplit(1, torch.randn(80, 8) @ U0.T, torch.randint(0, 4, (80,)), torch.randn(32, 8) @ U0.T, torch.randint(0, 4, (32,)), [0, 1, 2, 3])
+
+    learner = DPCOCLExactLearner(
+        in_dim=16,
+        num_classes=4,
+        device=torch.device("cpu"),
+        max_probes_per_task=8,
+        U_init=U0,
+        slack_eps=0.05,
+        allow_expansion=False,
+        project_every=1,
+    )
+    learner.fit_task(t0, epochs=3, batch_size=32, lr=0.1)
+    learner.fit_task(t1, epochs=3, batch_size=32, lr=0.1)
+
+    audits = learner.audit_theorem_bounds([t0, t1])
+    assert len(audits) == 1
+    assert audits[0]["certificate_scope"] == "raw_readout"
+    assert audits[0]["val_bound_holds"] is True
+
+    summary = summarize_audit_metrics(audits)
+    assert summary["count"] == 1
+    assert summary["pass_rate_val"] == 1.0
+    assert summary["min_signed_gap_val"] >= -1e-4
+
+    mem_stats = learner.memory_breakdown()
+    assert mem_stats["prior_bytes"] == learner.prior_bytes()
+    assert mem_stats["episodic_bytes"] == learner.episodic_bytes()
+    assert mem_stats["persistent_bytes"] == mem_stats["prior_bytes"] + mem_stats["episodic_bytes"]
+    assert mem_stats["live_cache_bytes"] > 0
+    assert mem_stats["audit_only_bytes"] > 0
+
+
 if __name__ == "__main__":
     tests = [
         test_1_softmax_ce_lipschitz_and_smoothness,
@@ -194,6 +344,9 @@ if __name__ == "__main__":
         test_5_exact_zero_forgetting_invariant,
         test_6_gpm_post_step_delta_orthogonality_sgd_and_adam,
         test_7_weight_normalized_readout_invariance_and_byte_accounting,
+        test_8_prop1_tighter_residual_and_discarded_spectrum,
+        test_9_wn_counterexample_raw_vs_deployed_certificate,
+        test_10_unconditional_audit_summary_and_memory_breakdown,
     ]
     for i, fn in enumerate(tests, 1):
         fn()
