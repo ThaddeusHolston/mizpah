@@ -6,7 +6,8 @@ Combines:
    the wire via to_bytes / from_bytes), storing probe-space Fenchel duals (xi_dual,
    mu_dual) at ~36.36 KB/task independent of model parameter count.
 2. Pre-step sequential O(1)-VRAM Rockafellar-Wets Augmented Lagrangian + clamped
-   Dual-Gradient Ratio Clipping under AdamW.
+   Dual-Gradient Ratio Clipping under AdamW (weight_decay=0.0; stage-anchored trust
+   region replaces zero-centered decay).
 3. Post-step tangent-space MIZPAH-JVP projection via vectorized torch.func.vmap + jvp
    and warm-started Boyle-Dykstra sweeps to snap AdamW moment excursions back to c_k <= 0.
 """
@@ -785,7 +786,7 @@ def build_active_tangent_basis(
 @dataclass
 class EllipsoidGRPOConfig:
     lr: float = 4e-3
-    weight_decay: float = 1e-2
+    weight_decay: float = 0.0         # Keep 0.0 so AdamW does not decay out of past ellipsoids
     clip_eps: float = 0.2
     grpo_epochs: int = 2              # Multi-epoch updates so PPO clipping actively fires
     adv_eps: float = 1e-6
@@ -794,7 +795,7 @@ class EllipsoidGRPOConfig:
     min_grad_floor: float = 1e-2      # Lower clamp for EMA floor stability
     use_ema_floor: bool = True        # Adaptive EMA floor for AdamW scale changes
     ema_decay: float = 0.95
-    lambda_tr: float = 1e-3           # Mild LoRA trust-region coefficient (Section 3.4)
+    lambda_tr: float = 1e-3           # Stage-anchored LoRA trust region (replaces weight decay)
     al_dual_update_every: int = 4     # Outer Rockafellar-Wets multiplier cadence
     al_rho_growth: float = 1.05       # Mild penalty growth when c_prop > 0
     al_rho_max: float = 500.0         # Upper cap preventing AdamW gradient explosion
@@ -1249,6 +1250,7 @@ if __name__ == "__main__":
 
     cfg = EllipsoidGRPOConfig(
         lr=4e-3,
+        weight_decay=0.0,
         grpo_epochs=2,
         gamma_ratio=1.0,
         grad_floor=0.5,
