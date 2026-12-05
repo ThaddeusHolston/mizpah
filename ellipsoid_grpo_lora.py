@@ -9,8 +9,8 @@ Combines:
    Dual-Gradient Ratio Clipping under AdamW (weight_decay=0.0) paired with decoupled,
    stage-anchored trust-region decay applied directly to parameters.
 3. Post-step tangent-space MIZPAH-JVP projection via vectorized torch.func.vmap + jvp
-   and warm-started Boyle-Dykstra sweeps, followed by step-space half-space projection
-   of AdamW's exp_avg and c_post-driven Rockafellar-Wets dual updates.
+   and warm-started Boyle-Dykstra sweeps, followed by gated step-space half-space
+   projection of AdamW's exp_avg and c_post-driven Rockafellar-Wets dual updates.
 """
 
 from __future__ import annotations
@@ -804,7 +804,7 @@ def project_adamw_momentum_after_jvp(
     optimizer: torch.optim.Optimizer,
     lora_params: Sequence[nn.Parameter],
     p_prop_snapshot: Sequence[torch.Tensor],
-    damping: float = 1.0,
+    damping: float = 0.5,
 ) -> torch.Tensor:
     """
     Removes the outward-pointing component of AdamW's preconditioned step direction
@@ -872,7 +872,8 @@ class EllipsoidGRPOConfig:
     al_rho_max: float = 500.0         # Upper cap preventing gradient explosion
     enable_post_step_jvp: bool = True # Post-step tangent-space AdamW moment check
     project_adamw_momentum: bool = True  # Step-space half-space projection of exp_avg
-    momentum_damping: float = 1.0     # 1.0 = exact outward cancellation; >1.0 = reflection
+    momentum_proj_tol: float = 0.05   # Gate momentum projection to max(c_prop) >= tol
+    momentum_damping: float = 0.5     # 0.5 = soft damping; 1.0 = full outward cancellation
     jvp_trigger_tol: float = 1e-4     # Project whenever max_k c_k(theta_prop) > tol
     jvp_zero_sync_mode: bool = False  # If True, skips outer .item() gate on jvp_every cadence
     jvp_every: int = 1                # Cadence when jvp_zero_sync_mode=True
@@ -941,8 +942,8 @@ def evaluate_ellipsoid_constraint(
 class EllipsoidGRPOTrainer:
     """
     Combines pre-step Rockafellar-Wets + Dual-Gradient Ratio Clipping, decoupled
-    stage-anchored trust region, post-step MIZPAH-JVP projection, and step-space
-    AdamW momentum projection.
+    stage-anchored trust region, post-step MIZPAH-JVP projection, and gated
+    step-space AdamW momentum projection.
     """
 
     def __init__(self, model: SharedLoRATransformer, cfg: EllipsoidGRPOConfig) -> None:
@@ -1006,7 +1007,7 @@ class EllipsoidGRPOTrainer:
     ) -> Tuple[bool, torch.Tensor, List[torch.Tensor], List[torch.Tensor], List[torch.Tensor]]:
         """
         Inspects post-AdamW theta_prop, projects violating steps back onto cap_k E_k^tan,
-        and removes outward AdamW exp_avg momentum in preconditioned step space.
+        and applies gated step-space AdamW exp_avg projection when max(c_prop) >= tol.
         """
         device = theta_old_flat.device
         zero_alpha = torch.zeros((), dtype=torch.float32, device=device)
@@ -1019,11 +1020,11 @@ class EllipsoidGRPOTrainer:
         if not self.cfg.enable_post_step_jvp:
             return False, zero_alpha, c_prop_list, c_prop_list, q_prop_list
 
+        max_c_prop_t = torch.stack(c_prop_list).max()
         if self.cfg.jvp_zero_sync_mode:
             should_run = (self.step_count % self.cfg.jvp_every) == 0
         else:
-            max_viol = float(torch.stack(c_prop_list).max().item())
-            should_run = max_viol > self.cfg.jvp_trigger_tol
+            should_run = float(max_c_prop_t.item()) > self.cfg.jvp_trigger_tol
 
         if not should_run:
             return False, zero_alpha, c_prop_list, c_prop_list, q_prop_list
@@ -1113,12 +1114,18 @@ class EllipsoidGRPOTrainer:
 
         mom_alpha = zero_alpha
         if self.cfg.project_adamw_momentum:
-            mom_alpha = project_adamw_momentum_after_jvp(
-                optimizer=self.optimizer,
-                lora_params=self.lora_params,
-                p_prop_snapshot=p_prop_snapshot,
-                damping=self.cfg.momentum_damping,
+            should_proj_mom = (
+                True
+                if self.cfg.jvp_zero_sync_mode
+                else float(max_c_prop_t.item()) >= self.cfg.momentum_proj_tol
             )
+            if should_proj_mom:
+                mom_alpha = project_adamw_momentum_after_jvp(
+                    optimizer=self.optimizer,
+                    lora_params=self.lora_params,
+                    p_prop_snapshot=p_prop_snapshot,
+                    damping=self.cfg.momentum_damping,
+                )
 
         return True, mom_alpha, c_prop_list, c_post_list, q_post_list
 
@@ -1187,7 +1194,7 @@ class EllipsoidGRPOTrainer:
             self.cfg.lambda_tr,
         )
 
-        # Step 3b: Post-step MIZPAH-JVP projection + step-space AdamW momentum projection
+        # Step 3b: Post-step MIZPAH-JVP projection + gated step-space AdamW momentum projection
         (
             did_project,
             mom_alpha,
@@ -1367,7 +1374,9 @@ if __name__ == "__main__":
     print(f"[Unit Test] Warm-vs-cold Fenchel-dual Dykstra l2 diff = {dykstra_diff:.3e}")
 
     # Byte-accurate geometry matching Section 5: d_k = 32, L = 128, |V_k| = 63 (+1 tail = 64)
+    # Tokens {0, 1, 2} are reserved exclusively as task prefixes (payload sampled from [3, 256)).
     VOCAB_SIZE = 256
+    PAYLOAD_LOW = 3
     PROMPT_LEN = 128
     D_K = 32
     model = SharedLoRATransformer(
@@ -1391,7 +1400,8 @@ if __name__ == "__main__":
         lambda_tr=1e-3,
         enable_post_step_jvp=True,
         project_adamw_momentum=True,
-        momentum_damping=1.0,
+        momentum_proj_tol=0.05,
+        momentum_damping=0.5,
         jvp_trigger_tol=1e-4,
         tangent_rank=12,
         dykstra_sweeps=16,
@@ -1399,12 +1409,14 @@ if __name__ == "__main__":
     )
     trainer = EllipsoidGRPOTrainer(model, cfg)
 
-    # Stage 0 & Stage 1: Constrained continual SFT -> wire-format witness round-trip
+    # Stage 0 (prefix=0) & Stage 1 (prefix=1): Constrained continual SFT -> wire-format witness
     witnesses: List[MizpahLoRAWitness] = []
     skill_val_sets: List[Tuple[str, torch.Tensor, torch.Tensor, torch.Tensor, float, float]] = []
     for skill_idx, target_offset in enumerate((16, 80)):
-        tr_ids = torch.randint(0, VOCAB_SIZE, (96, PROMPT_LEN), device=device)
-        val_ids = torch.randint(0, VOCAB_SIZE, (48, PROMPT_LEN), device=device)
+        tr_ids = torch.randint(PAYLOAD_LOW, VOCAB_SIZE, (96, PROMPT_LEN), device=device)
+        val_ids = torch.randint(PAYLOAD_LOW, VOCAB_SIZE, (48, PROMPT_LEN), device=device)
+        tr_ids[:, 0] = skill_idx
+        val_ids[:, 0] = skill_idx
         tr_pos = torch.full((96,), PROMPT_LEN - 1, dtype=torch.long, device=device)
         val_pos = torch.full((48,), PROMPT_LEN - 1, dtype=torch.long, device=device)
         tr_targets = (tr_ids[:, -1] % 8) + target_offset
@@ -1440,10 +1452,11 @@ if __name__ == "__main__":
             f"val_ce={val_loss0:.4f}, val_acc={val_acc0 * 100:.1f}%"
         )
 
-    # Stage 2: Fresh AdamW moments for Ellipsoid-GRPO with post-step MIZPAH-JVP
+    # Stage 2 (prefix=2): Fresh AdamW moments for Ellipsoid-GRPO with post-step MIZPAH-JVP
     trainer.snapshot_stage_anchor(reset_optimizer=True)
     B_PROMPTS, GROUP_G, GEN_LEN = 6, 4, 8
-    rl_prompts = torch.randint(0, VOCAB_SIZE, (B_PROMPTS, 32), device=device)
+    rl_prompts = torch.randint(PAYLOAD_LOW, VOCAB_SIZE, (B_PROMPTS, 32), device=device)
+    rl_prompts[:, 0] = 2
     target_band_low, target_band_high = 160, 176
 
     jvp_interventions = 0
