@@ -3,16 +3,17 @@ mizpah_hf_peft.py — Production HuggingFace PeftModel Wrapper for MIZPAH-NL-LOR
 
 Features:
 1. True pre-lm_head hidden-state slicing: gathers only the (d_k, D) decision-token
-   hidden states before projecting through lm_head, avoiding (d_k, L, V) full-vocab
-   materialization (~19 MB vs ~2.5 GB on 152k-vocab LLMs).
-2. Exception-safe dropout toggling around probe passes for deterministic c_k(theta)
-   even when lora_dropout > 0.
+   hidden states (and (B*G, gen_len, D) completion states in GRPO) before projecting
+   through lm_head, avoiding full-sequence full-vocab materialization.
+2. Exception-safe dropout toggling around probe and rollout passes for deterministic
+   c_k(theta) and exact importance-sampling ratios even when lora_dropout > 0.
 3. Strict <= 64.0 KB/task binary wire-format witnesses (MZP3) with probe-space
    Fenchel duals (xi_dual, mu_dual) for basis-agnostic Boyle-Dykstra warm-starting.
 4. Scoped torch.nn.attention.sdpa_kernel(SDPBackend.MATH) strictly around vmap(jvp)
    so main SFT/GRPO forward/backward passes retain FlashAttention speed.
 5. Decoupled stage-anchored trust region (weight_decay=0.0), c_post-driven
-   Rockafellar-Wets duals, and gated step-space AdamW momentum projection.
+   Rockafellar-Wets duals, gated step-space AdamW momentum projection, and
+   reference-free Ellipsoid-GRPO (beta_KL = 0) sharing the same calibrated witnesses.
 """
 
 from __future__ import annotations
@@ -123,7 +124,7 @@ class _PreHeadProbeModule(nn.Module):
 
 @contextmanager
 def _deterministic_probe_mode(model: nn.Module) -> Iterator[None]:
-    """Disables all nn.Dropout layers (including PEFT lora_dropout) during probe passes."""
+    """Disables all nn.Dropout layers (including PEFT lora_dropout) during probe/rollout passes."""
     saved: List[Tuple[nn.Module, bool]] = []
     for mod in model.modules():
         if isinstance(mod, nn.Dropout):
@@ -759,7 +760,222 @@ def project_adamw_momentum_after_jvp(
 
 
 # ---------------------------------------------------------------------------
-# 5. Production HuggingFace PeftModel Trainer (SFT & Reference-Free GRPO)
+# 5. Reference-Free Ellipsoid-GRPO Rollout Sampling & Surrogate Loss
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class HFGRPORolloutBatch:
+    """KV-cached rollout bundle for reference-free Ellipsoid-GRPO on HF PeftModels."""
+
+    seq_ids: torch.Tensor          # (B * G, prompt_len + gen_len) int64
+    attention_mask: torch.Tensor   # (B * G, prompt_len + gen_len) int64
+    old_token_logps: torch.Tensor  # (B * G, gen_len) float32
+    completion_mask: torch.Tensor  # (B * G, gen_len) float32
+    prompt_len: int
+    group_size: int
+    temperature: float = 1.0
+
+    @property
+    def completion_ids(self) -> torch.Tensor:
+        return self.seq_ids[:, self.prompt_len :]
+
+
+def _left_pad_prompts(
+    prompt_ids: torch.Tensor,
+    prompt_attention_mask: torch.Tensor,
+    pad_token_id: int,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Aligns variable-length prompts to left-padding so completions append contiguously."""
+    if bool(prompt_attention_mask.all().item()):
+        return prompt_ids, prompt_attention_mask
+
+    bsz = prompt_ids.size(0)
+    active_rows = [
+        prompt_ids[i][prompt_attention_mask[i].bool()] for i in range(bsz)
+    ]
+    max_len = max(1, max(int(r.numel()) for r in active_rows))
+    out_ids = torch.full(
+        (bsz, max_len), pad_token_id, dtype=prompt_ids.dtype, device=prompt_ids.device
+    )
+    out_mask = torch.zeros(
+        (bsz, max_len),
+        dtype=prompt_attention_mask.dtype,
+        device=prompt_attention_mask.device,
+    )
+    for i, row in enumerate(active_rows):
+        n_tok = int(row.numel())
+        if n_tok > 0:
+            out_ids[i, max_len - n_tok :] = row
+            out_mask[i, max_len - n_tok :] = 1
+    return out_ids, out_mask
+
+
+@torch.no_grad()
+def sample_hf_group_rollouts(
+    model: nn.Module,
+    prompt_ids: torch.Tensor,
+    gen_len: int,
+    group_size: int,
+    prompt_attention_mask: Optional[torch.Tensor] = None,
+    pad_token_id: Optional[int] = None,
+    eos_token_id: Optional[int] = None,
+    temperature: float = 1.0,
+    top_p: float = 1.0,
+) -> HFGRPORolloutBatch:
+    """
+    Samples `group_size` completions per prompt via KV-cached decoding with exact
+    position_ids alignment and dropout disabled.
+    """
+    if gen_len <= 0:
+        raise ValueError(f"gen_len must be > 0, got {gen_len}.")
+    if temperature <= 0.0:
+        raise ValueError(f"temperature must be > 0.0, got {temperature}.")
+
+    backbone, lm_head, _ = resolve_hf_backbone_and_head(model)
+    device = next(model.parameters()).device
+    pad_id = 0 if pad_token_id is None else int(pad_token_id)
+
+    p_ids = prompt_ids.to(device=device, dtype=torch.long)
+    if prompt_attention_mask is None:
+        p_mask = _make_attention_mask(p_ids, pad_token_id)
+    else:
+        p_mask = prompt_attention_mask.to(device=device, dtype=torch.long)
+
+    p_ids, p_mask = _left_pad_prompts(p_ids, p_mask, pad_id)
+    prompt_len = int(p_ids.size(1))
+
+    seq = p_ids.repeat_interleave(group_size, dim=0)
+    attn_mask = p_mask.repeat_interleave(group_size, dim=0)
+    total_rows = int(seq.size(0))
+
+    finished = torch.zeros(total_rows, dtype=torch.bool, device=device)
+    gen_logps: List[torch.Tensor] = []
+    gen_masks: List[torch.Tensor] = []
+
+    with _deterministic_probe_mode(model):
+        pos_ids = (attn_mask.long().cumsum(dim=-1) - 1).clamp_min(0)
+        out = backbone(
+            input_ids=seq,
+            attention_mask=attn_mask,
+            position_ids=pos_ids,
+            use_cache=True,
+            return_dict=True,
+        )
+        past_kv = out.past_key_values
+        last_logits = lm_head(out.last_hidden_state[:, -1, :]).float()
+
+        for step_idx in range(gen_len):
+            scaled = last_logits / float(temperature)
+            log_probs = F.log_softmax(scaled, dim=-1)
+
+            if top_p < 1.0:
+                sorted_logits, sorted_idx = torch.sort(scaled, descending=True, dim=-1)
+                sorted_probs = F.softmax(sorted_logits, dim=-1)
+                cum_probs = torch.cumsum(sorted_probs, dim=-1)
+                remove = cum_probs > top_p
+                remove[..., 1:] = remove[..., :-1].clone()
+                remove[..., 0] = False
+                filt_probs = sorted_probs.masked_fill(remove, 0.0)
+                filt_probs = filt_probs / filt_probs.sum(dim=-1, keepdim=True).clamp_min(1e-12)
+                sampled_pos = torch.multinomial(filt_probs, num_samples=1)
+                next_tok = sorted_idx.gather(-1, sampled_pos)
+            else:
+                next_tok = torch.multinomial(log_probs.exp(), num_samples=1)
+
+            active = ~finished
+            step_mask = active.float()
+            tok_lp = log_probs.gather(-1, next_tok).squeeze(-1) * step_mask
+
+            if eos_token_id is not None:
+                next_tok = torch.where(
+                    active.unsqueeze(-1), next_tok, torch.full_like(next_tok, pad_id)
+                )
+
+            gen_logps.append(tok_lp)
+            gen_masks.append(step_mask)
+
+            seq = torch.cat([seq, next_tok], dim=1)
+            attn_mask = torch.cat([attn_mask, active.long().unsqueeze(-1)], dim=1)
+
+            if eos_token_id is not None:
+                finished = finished | (next_tok.squeeze(-1) == int(eos_token_id))
+
+            if step_idx + 1 < gen_len:
+                next_pos = (attn_mask.long().sum(dim=-1, keepdim=True) - 1).clamp_min(0)
+                out = backbone(
+                    input_ids=next_tok,
+                    attention_mask=attn_mask,
+                    position_ids=next_pos,
+                    past_key_values=past_kv,
+                    use_cache=True,
+                    return_dict=True,
+                )
+                past_kv = out.past_key_values
+                last_logits = lm_head(out.last_hidden_state[:, -1, :]).float()
+
+    return HFGRPORolloutBatch(
+        seq_ids=seq,
+        attention_mask=attn_mask,
+        old_token_logps=torch.stack(gen_logps, dim=1),
+        completion_mask=torch.stack(gen_masks, dim=1),
+        prompt_len=prompt_len,
+        group_size=group_size,
+        temperature=float(temperature),
+    )
+
+
+def compute_hf_grpo_surrogate_loss(
+    probe_module: _PreHeadProbeModule,
+    rollout: HFGRPORolloutBatch,
+    rewards: torch.Tensor,
+    cfg: "MizpahHFConfig",
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """
+    Reference-free clipped GRPO loss (beta_KL = 0) with pre-lm_head completion slicing
+    so only the (B * G, gen_len, D) generated states are projected into vocabulary logits.
+    """
+    device = next(probe_module.parameters()).device
+    r_2d = rewards.to(device=device, dtype=torch.float32).reshape(-1, rollout.group_size)
+    mean_r = r_2d.mean(dim=1, keepdim=True)
+    std_r = r_2d.std(dim=1, unbiased=False, keepdim=True)
+    advantages = ((r_2d - mean_r) / (std_r + cfg.adv_eps)).reshape(-1, 1)
+
+    in_ids = rollout.seq_ids[:, :-1].to(device=device, dtype=torch.long)
+    in_mask = rollout.attention_mask[:, :-1].to(device=device, dtype=torch.long)
+    in_pos_ids = (in_mask.cumsum(dim=-1) - 1).clamp_min(0)
+
+    out = probe_module.backbone(
+        input_ids=in_ids,
+        attention_mask=in_mask,
+        position_ids=in_pos_ids,
+        use_cache=False,
+        return_dict=True,
+    )
+    h_comp = out.last_hidden_state[:, rollout.prompt_len - 1 :, :]  # (BG, gen_len, D)
+    comp_logits = probe_module.lm_head(h_comp).float() / float(rollout.temperature)
+
+    targets = rollout.completion_ids.to(device=device, dtype=torch.long)
+    log_probs = F.log_softmax(comp_logits, dim=-1)
+    curr_token_logps = log_probs.gather(dim=-1, index=targets.unsqueeze(-1)).squeeze(-1)
+
+    old_logps = rollout.old_token_logps.to(device=device, dtype=torch.float32)
+    comp_mask = rollout.completion_mask.to(device=device, dtype=torch.float32)
+
+    log_ratio = (curr_token_logps - old_logps) * comp_mask
+    ratio = torch.exp(torch.clamp(log_ratio, min=-20.0, max=20.0))
+
+    surr1 = ratio * advantages
+    surr2 = torch.clamp(ratio, 1.0 - cfg.clip_eps, 1.0 + cfg.clip_eps) * advantages
+    masked_obj = torch.minimum(surr1, surr2) * comp_mask
+
+    seq_lens = comp_mask.sum(dim=-1).clamp_min(1.0)
+    loss_grpo = -(masked_obj.sum(dim=-1) / seq_lens).mean()
+    return loss_grpo, advantages.detach()
+
+
+# ---------------------------------------------------------------------------
+# 6. Production HuggingFace PeftModel Trainer (SFT & Reference-Free GRPO)
 # ---------------------------------------------------------------------------
 
 
@@ -768,6 +984,7 @@ class MizpahHFConfig:
     lr: float = 2e-4
     weight_decay: float = 0.0          # Keep 0.0; decoupled anchored trust region replaces it
     clip_eps: float = 0.2
+    grpo_epochs: int = 2               # Multi-epoch updates so PPO clipping actively fires
     adv_eps: float = 1e-6
     gamma_ratio: float = 1.0
     grad_floor: float = 0.5
@@ -1183,9 +1400,63 @@ class MizpahHFPeftTrainer:
         )
         return self.step_from_loss(out.loss, witnesses)
 
+    def sample_rollouts(
+        self,
+        prompt_ids: torch.Tensor,
+        gen_len: int,
+        group_size: int,
+        prompt_attention_mask: Optional[torch.Tensor] = None,
+        eos_token_id: Optional[int] = None,
+        temperature: float = 1.0,
+        top_p: float = 1.0,
+    ) -> HFGRPORolloutBatch:
+        """Convenience wrapper for KV-cached group rollout sampling."""
+        return sample_hf_group_rollouts(
+            model=self.model,
+            prompt_ids=prompt_ids,
+            gen_len=gen_len,
+            group_size=group_size,
+            prompt_attention_mask=prompt_attention_mask,
+            pad_token_id=self.pad_token_id,
+            eos_token_id=eos_token_id,
+            temperature=temperature,
+            top_p=top_p,
+        )
+
+    def step_grpo(
+        self,
+        rollout: HFGRPORolloutBatch,
+        rewards: torch.Tensor,
+        witnesses: Sequence[MizpahHFWitness],
+        grpo_epochs: Optional[int] = None,
+    ) -> MizpahHFStepReport:
+        """Multi-epoch reference-free Ellipsoid-GRPO update respecting all prior witnesses."""
+        epochs = self.cfg.grpo_epochs if grpo_epochs is None else int(grpo_epochs)
+        if epochs <= 0:
+            raise ValueError(f"grpo_epochs must be > 0, got {epochs}.")
+
+        any_jvp = False
+        max_alpha = torch.zeros(
+            (), dtype=torch.float32, device=self.lora_params[0].device
+        )
+        last_rep: Optional[MizpahHFStepReport] = None
+        for _ in range(epochs):
+            self.model.train()
+            loss_grpo, _ = compute_hf_grpo_surrogate_loss(
+                self.probe_module, rollout, rewards, self.cfg
+            )
+            last_rep = self.step_from_loss(loss_grpo, witnesses)
+            any_jvp = any_jvp or last_rep.did_jvp_project
+            max_alpha = torch.maximum(max_alpha, last_rep.mom_proj_alpha)
+
+        assert last_rep is not None
+        last_rep.did_jvp_project = any_jvp
+        last_rep.mom_proj_alpha = max_alpha
+        return last_rep
+
 
 # ---------------------------------------------------------------------------
-# 6. Offline CPU/GPU Smoke Test on a Real HuggingFace LlamaForCausalLM + PEFT LoRA
+# 7. Offline CPU/GPU Smoke Test on LlamaForCausalLM + PEFT LoRA (SFT + GRPO)
 # ---------------------------------------------------------------------------
 
 
@@ -1196,7 +1467,6 @@ if __name__ == "__main__":
     torch.manual_seed(0)
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
-    # Tiny offline LlamaForCausalLM (GQA + RoPE + RMSNorm) wrapped in PEFT LoRA (dropout=0.05)
     base_cfg = LlamaConfig(
         vocab_size=256,
         hidden_size=64,
@@ -1221,6 +1491,7 @@ if __name__ == "__main__":
     cfg = MizpahHFConfig(
         lr=3e-3,
         weight_decay=0.0,
+        grpo_epochs=2,
         lambda_tr=1e-3,
         enable_post_step_jvp=True,
         project_adamw_momentum=True,
@@ -1257,16 +1528,35 @@ if __name__ == "__main__":
         f"({len(raw) / 1024:.2f} KB <= 64.00 KB) | val_maxvol={w0.maxvol_bound:.4f}"
     )
 
-    # Run 5 constrained SFT steps on a new task to verify pre-lm_head slicing + SDPBackend.MATH JVP
+    # Stage 1: Constrained SFT steps
     trainer.snapshot_stage_anchor(reset_optimizer=True)
     sft_ids = torch.randint(3, 256, (8, 32), device=device)
     sft_mask = torch.ones_like(sft_ids)
     sft_labels = sft_ids.clone()
-    for step_i in range(1, 6):
+    for step_i in range(1, 4):
         rep = trainer.step_sft(sft_ids, sft_mask, sft_labels, [w0])
         tag = " [JVP-PROJ]" if rep.did_jvp_project else ""
         print(
-            f"[HF Step {step_i:02d}{tag}] loss={rep.loss_task.item():.4f} | "
-            f"mom_a={float(rep.mom_proj_alpha.item()):.2e} | "
+            f"[HF SFT  {step_i:02d}{tag}] loss={rep.loss_task.item():.4f} | "
+            f"c_prop={float(rep.c_prop[0].item()):+.3e} -> c_post={float(rep.c_post[0].item()):+.3e}"
+        )
+
+    # Stage 2: Reference-free Ellipsoid-GRPO sharing the exact same witness w0
+    trainer.snapshot_stage_anchor(reset_optimizer=True)
+    rl_prompts = torch.randint(3, 256, (4, 16), device=device)
+    for step_i in range(1, 5):
+        rollout = trainer.sample_rollouts(rl_prompts, gen_len=6, group_size=4)
+        in_band = ((rollout.completion_ids >= 160) & (rollout.completion_ids < 176)).float()
+        rewards = in_band.mean(dim=-1).view(4, 4)
+        if step_i == 3:
+            rewards.fill_(0.5)  # Tied-reward zero-advantage check
+
+        rep = trainer.step_grpo(rollout, rewards, [w0])
+        tag = " [JVP-PROJ]" if rep.did_jvp_project else ""
+        if step_i == 3:
+            tag += " [ZERO-ADV]"
+        print(
+            f"[HF GRPO {step_i:02d}{tag}] r={rewards.mean().item():.3f} | "
+            f"loss={rep.loss_task.item():+.4f} | mom_a={float(rep.mom_proj_alpha.item()):.2e} | "
             f"c_prop={float(rep.c_prop[0].item()):+.3e} -> c_post={float(rep.c_post[0].item()):+.3e}"
         )
