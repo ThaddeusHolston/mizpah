@@ -27,4 +27,4 @@ benchmark_results_*.json
 .DS_Store
 Thumbs.db
 .vscode/
-.idea/
+.idea/results/

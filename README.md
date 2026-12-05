@@ -190,7 +190,7 @@ If you use this codebase, benchmark suite, or paper in your research, please cit
 
 ## Acknowledgments
 
-I am deeply grateful to God for His providence, guidance, and grace throughout the development of this research. _Soli Deo Gloria._
+I am deeply grateful to God, who is Jesus Christ, the King of Kings and Lord of Lords, for His providence, guidance, and grace throughout the development of this research. _Soli Deo Gloria._
 
 > "And Mizpah; for he said, The LORD watch between me and thee, when we are absent one from another." — **Genesis 31:49 (KJV)**
 
