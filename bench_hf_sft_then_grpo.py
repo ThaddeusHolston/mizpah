@@ -8,8 +8,9 @@ checkpoint, compares two paired Stage 2 RL arms on BoolQ (beta_KL = 0):
   2. Ellipsoid-GRPO     (constrained by the sealed SST-2 + AG News witnesses)
 
 Supports preregistered equal-step (e.g. step 60) paired comparisons, scheduled
-10-step checkpoint evaluations, training-sampler contrast diagnostics, and
-first-crossing reward-matched analyses at prespecified targets (0.55 and 0.60).
+10-step checkpoint evaluations with exact Yes/No prediction & confusion counts,
+training-sampler contrast diagnostics, and first-crossing reward-matched analyses
+at prespecified targets (0.55 and 0.60).
 
 Exact CE decomposition on prior tasks (at common example/task weighting):
     CE_full(z, y) = Verb_NLL(z, y) + softplus(z_tail - z_{V_k})
@@ -18,7 +19,7 @@ Usage:
     python bench_hf_sft_then_grpo.py
     python bench_hf_sft_then_grpo.py --model Qwen/Qwen2.5-0.5B --seeds 42 43 44 \
         --max-len 192 --sft-steps 30 --grpo-steps 60 --eval-every 10 \
-        --rl-lr 5e-4 --group-size 8 --temperature 1.15
+        --rl-lr 5e-4 --group-size 8 --temperature 1.15 --projection-mode newton_dykstra
 """
 
 from __future__ import annotations
@@ -121,6 +122,15 @@ class BoolQEvalMetrics:
     acc_given_valid: float    # Correct / Valid (0.0 if no valid outputs)
     n_eval: int               # Number of evaluated prompts
     majority_baseline: float  # Majority-class fraction on the evaluated subset
+    n_pred_yes: int           # Count of completions starting with 'yes'
+    n_pred_no: int            # Count of completions starting with 'no'
+    n_pred_invalid: int       # Count of off-format completions
+    tp: int                   # true=yes, pred=yes
+    fp: int                   # true=no,  pred=yes
+    tn: int                   # true=no,  pred=no
+    fn: int                   # true=yes, pred=no
+    inv_true_yes: int         # true=yes, pred=invalid
+    inv_true_no: int          # true=no,  pred=invalid
 
 
 def _resolve_single_token_id(tokenizer, candidates: Sequence[str]) -> int:
@@ -350,7 +360,7 @@ def score_boolq_completions_detailed(
 
     Returns:
       rewards: (B, G) float32 tensor on completion_ids.device
-      counts:  exact integer numerators/denominators for sampler diagnostics
+      counts:  exact integer numerators/denominators and 2x2 Yes/No confusion counts
     """
     bsz = int(class_indices.numel())
     comp_cpu = completion_ids.detach().cpu().tolist()
@@ -359,21 +369,45 @@ def score_boolq_completions_detailed(
     rewards: List[float] = []
     n_valid = 0
     n_correct = 0
+    n_pred_yes = 0
+    n_pred_no = 0
+    n_pred_invalid = 0
+    tp = fp = tn = fn = inv_true_yes = inv_true_no = 0
+
     for i in range(bsz):
-        target_word = "yes" if y_cpu[i] == 1 else "no"
+        is_true_yes = (y_cpu[i] == 1)
+        target_word = "yes" if is_true_yes else "no"
         for g in range(group_size):
             toks = comp_cpu[i * group_size + g]
             text = tokenizer.decode(toks, skip_special_tokens=True).strip().lower()
             first_word = text.split()[0].strip(".,!?:;\"'") if text else ""
-            if first_word == target_word:
-                rewards.append(1.0)
+            if first_word == "yes":
+                n_pred_yes += 1
                 n_valid += 1
-                n_correct += 1
-            elif first_word in ("yes", "no"):
-                rewards.append(0.1)
+                if is_true_yes:
+                    rewards.append(1.0)
+                    n_correct += 1
+                    tp += 1
+                else:
+                    rewards.append(0.1)
+                    fp += 1
+            elif first_word == "no":
+                n_pred_no += 1
                 n_valid += 1
+                if not is_true_yes:
+                    rewards.append(1.0)
+                    n_correct += 1
+                    tn += 1
+                else:
+                    rewards.append(0.1)
+                    fn += 1
             else:
                 rewards.append(0.0)
+                n_pred_invalid += 1
+                if is_true_yes:
+                    inv_true_yes += 1
+                else:
+                    inv_true_no += 1
 
     rew_t = torch.tensor(rewards, dtype=torch.float32, device=completion_ids.device).view(
         bsz, group_size
@@ -385,6 +419,15 @@ def score_boolq_completions_detailed(
         "n_total": bsz * group_size,
         "n_contrast_groups": n_contrast,
         "n_groups": bsz,
+        "n_pred_yes": n_pred_yes,
+        "n_pred_no": n_pred_no,
+        "n_pred_invalid": n_pred_invalid,
+        "tp": tp,
+        "fp": fp,
+        "tn": tn,
+        "fn": fn,
+        "inv_true_yes": inv_true_yes,
+        "inv_true_no": inv_true_no,
     }
     return rew_t, counts
 
@@ -421,9 +464,11 @@ def evaluate_peft_split(
             b_pos = split.eval_pos[s : s + batch_size].to(device)
             b_tgt = split.target_ids[s : s + batch_size].to(device)
             b_cls = split.class_indices[s : s + batch_size].to(device)
-            b_mask = _make_attention_mask(b_ids, pad_token_id)
+            b_max = min(int(b_ids.size(1)), int(b_pos.max().item()) + 1)
+            b_ids_trim = b_ids[:, :b_max]
+            b_mask = _make_attention_mask(b_ids_trim, pad_token_id)
 
-            logits = probe_mod(b_ids, b_mask, b_pos).float()
+            logits = probe_mod(b_ids_trim, b_mask, b_pos).float()
             total_ce += float(F.cross_entropy(logits, b_tgt, reduction="sum").item())
 
             v_logits = logits.index_select(-1, verb_t)
@@ -460,9 +505,9 @@ def evaluate_boolq_reward(
     temperature: float = 0.7,
 ) -> BoolQEvalMetrics:
     """
-    Measures held-out BoolQ rollout reward, format validity, and exact correctness
-    under a forked deterministic RNG stream so both arms share identical eval draws.
-    If eval_samples <= 0, evaluates the entire split.
+    Measures held-out BoolQ rollout reward, format validity, exact correctness,
+    and predicted Yes/No confusion counts under a forked deterministic RNG stream
+    so both arms share identical evaluation draws.
     """
     total_avail = int(split.input_ids.size(0))
     n = total_avail if eval_samples <= 0 else min(eval_samples, total_avail)
@@ -470,8 +515,7 @@ def evaluate_boolq_reward(
     majority_baseline = max(pos_count, n - pos_count) / float(n)
 
     total_r = 0.0
-    total_valid = 0
-    total_correct = 0
+    totals: Dict[str, int] = defaultdict(int)
     fork_devices = [torch.cuda.current_device()] if device.type == "cuda" else []
 
     with torch.random.fork_rng(devices=fork_devices):
@@ -494,17 +538,56 @@ def evaluate_boolq_reward(
                 tokenizer, rollout.completion_ids, cls_y, group_size=1
             )
             total_r += float(r.sum().item())
-            total_valid += counts["n_valid"]
-            total_correct += counts["n_correct"]
+            for k, v in counts.items():
+                totals[k] += v
 
+    n_valid = totals["n_valid"]
+    n_correct = totals["n_correct"]
     return BoolQEvalMetrics(
         reward=total_r / float(n),
-        valid_rate=total_valid / float(n),
-        correct_rate=total_correct / float(n),
-        acc_given_valid=(total_correct / float(total_valid)) if total_valid > 0 else 0.0,
+        valid_rate=n_valid / float(n),
+        correct_rate=n_correct / float(n),
+        acc_given_valid=(n_correct / float(n_valid)) if n_valid > 0 else 0.0,
         n_eval=n,
         majority_baseline=majority_baseline,
+        n_pred_yes=totals["n_pred_yes"],
+        n_pred_no=totals["n_pred_no"],
+        n_pred_invalid=totals["n_pred_invalid"],
+        tp=totals["tp"],
+        fp=totals["fp"],
+        tn=totals["tn"],
+        fn=totals["fn"],
+        inv_true_yes=totals["inv_true_yes"],
+        inv_true_no=totals["inv_true_no"],
     )
+
+
+def _boolq_eval_dict(bq_eval: BoolQEvalMetrics, pre_reward: Optional[float] = None) -> Dict[str, Any]:
+    inv_n = 1.0 / float(bq_eval.n_eval)
+    d: Dict[str, Any] = {
+        "boolq_reward": bq_eval.reward,
+        "boolq_eval_valid_rate": bq_eval.valid_rate,
+        "boolq_eval_correct_rate": bq_eval.correct_rate,
+        "boolq_eval_acc_given_valid": bq_eval.acc_given_valid,
+        "boolq_eval_n": bq_eval.n_eval,
+        "boolq_eval_majority_baseline": bq_eval.majority_baseline,
+        "boolq_eval_pred_yes": bq_eval.n_pred_yes,
+        "boolq_eval_pred_no": bq_eval.n_pred_no,
+        "boolq_eval_pred_invalid": bq_eval.n_pred_invalid,
+        "boolq_eval_pred_yes_rate": bq_eval.n_pred_yes * inv_n,
+        "boolq_eval_pred_no_rate": bq_eval.n_pred_no * inv_n,
+        "boolq_eval_confusion": {
+            "tp": bq_eval.tp,
+            "fp": bq_eval.fp,
+            "tn": bq_eval.tn,
+            "fn": bq_eval.fn,
+            "inv_true_yes": bq_eval.inv_true_yes,
+            "inv_true_no": bq_eval.inv_true_no,
+        },
+    }
+    if pre_reward is not None:
+        d["boolq_reward_delta"] = bq_eval.reward - pre_reward
+    return d
 
 
 def _evaluate_checkpoint(
@@ -569,13 +652,7 @@ def _evaluate_checkpoint(
         "boolq_ce": bq_m.ce,
         "boolq_vnll": bq_m.vnll,
         "boolq_tail_comp": bq_m.tail_comp,
-        "boolq_reward": bq_eval.reward,
-        "boolq_reward_delta": bq_eval.reward - bq_pre_eval.reward,
-        "boolq_eval_valid_rate": bq_eval.valid_rate,
-        "boolq_eval_correct_rate": bq_eval.correct_rate,
-        "boolq_eval_acc_given_valid": bq_eval.acc_given_valid,
-        "boolq_eval_n": bq_eval.n_eval,
-        "boolq_eval_majority_baseline": bq_eval.majority_baseline,
+        **_boolq_eval_dict(bq_eval, pre_reward=bq_pre_eval.reward),
     }
 
 
@@ -642,7 +719,6 @@ def run_seed(
         task_type="CAUSAL_LM",
     )
     peft_model = get_peft_model(base_model, lora_cfg).to(device)
-    # Keep trainable LoRA adapters in FP32 for exact AdamW updates, Boyle-Dykstra, and vmap(jvp)
     for param in peft_model.parameters():
         if param.requires_grad and param.dtype != torch.float32:
             param.data = param.data.float()
@@ -652,6 +728,7 @@ def run_seed(
         weight_decay=0.0,
         lambda_tr=1e-3,
         enable_post_step_jvp=True,
+        projection_mode=args.projection_mode,
         project_adamw_momentum=True,
         momentum_proj_tol=0.05,
         momentum_damping=0.5,
@@ -700,8 +777,8 @@ def run_seed(
         witnesses.append(MizpahHFWitness.from_bytes(raw, device=device, task_name=w.task_name))
         print(
             f"  [Sealed {w.task_name} | seed={seed}] V_k={w.verbalizer_ids.numel()} | "
-            f"R_k={float(w.R_k.item()):.3f} | wire={len(raw):,} B ({len(raw)/1024:.2f} KB <= 64.00 KB) "
-            f"| val_maxvol={w.maxvol_bound:.3f}",
+            f"probes={tuple(w.probe_token_ids.shape)} | R_k={float(w.R_k.item()):.3f} | "
+            f"wire={len(raw):,} B ({len(raw)/1024:.2f} KB <= 64.00 KB) | val_maxvol={w.maxvol_bound:.3f}",
             flush=True,
         )
 
@@ -715,7 +792,7 @@ def run_seed(
                 f"{ev_t.name}={m.acc*100:.1f}% (ce={m.ce:.2f}, vnll={m.vnll:.2f}, tail={m.tail_comp:.2f})"
             )
         print(
-            f"  [SFT Stage {stage_idx}:{task.name} | JVP={jvp_hits}/{args.sft_steps}] "
+            f"  [SFT Stage {stage_idx}:{task.name} | PROJ={jvp_hits}/{args.sft_steps}] "
             + " | ".join(eval_strs),
             flush=True,
         )
@@ -747,23 +824,21 @@ def run_seed(
         "ag_news_ce": pre_rl_metrics["ag_news"].ce,
         "ag_news_vnll": pre_rl_metrics["ag_news"].vnll,
         "ag_news_tail_comp": pre_rl_metrics["ag_news"].tail_comp,
+        "avg_forgetting": 0.0,
+        "avg_ce_delta": 0.0,
+        "avg_vnll_delta": 0.0,
+        "avg_tail_comp_delta": 0.0,
         "boolq_acc": bq_pre.acc,
         "boolq_tail_comp": bq_pre.tail_comp,
-        "boolq_reward": bq_pre_eval.reward,
-        "boolq_eval_valid_rate": bq_pre_eval.valid_rate,
-        "boolq_eval_correct_rate": bq_pre_eval.correct_rate,
-        "boolq_eval_n": bq_pre_eval.n_eval,
-        "boolq_eval_majority_baseline": bq_pre_eval.majority_baseline,
+        **_boolq_eval_dict(bq_pre_eval, pre_reward=bq_pre_eval.reward),
     }
     print(
         f"  [Pre-RL Step 0 | seed={seed}] sst2={pre_rl_metrics['sst2'].acc*100:.1f}% "
         f"(ce={pre_rl_metrics['sst2'].ce:.2f}, tail={pre_rl_metrics['sst2'].tail_comp:.2f}) | "
         f"ag_news={pre_rl_metrics['ag_news'].acc*100:.1f}% "
         f"(ce={pre_rl_metrics['ag_news'].ce:.2f}, tail={pre_rl_metrics['ag_news'].tail_comp:.2f}) | "
-        f"boolq_acc={bq_pre.acc*100:.1f}% (tail={bq_pre.tail_comp:.2f}) | "
-        f"boolq_r={bq_pre_eval.reward:.3f} (valid={bq_pre_eval.valid_rate*100:.1f}%, "
-        f"corr={bq_pre_eval.correct_rate*100:.1f}%, n={bq_pre_eval.n_eval}, "
-        f"maj={bq_pre_eval.majority_baseline*100:.1f}%)",
+        f"boolq_r={bq_pre_eval.reward:.4f} (Y/N/Inv={bq_pre_eval.n_pred_yes}/{bq_pre_eval.n_pred_no}/{bq_pre_eval.n_pred_invalid}, "
+        f"corr={bq_pre_eval.correct_rate*100:.1f}%, maj={bq_pre_eval.majority_baseline*100:.1f}%)",
         flush=True,
     )
 
@@ -781,6 +856,8 @@ def run_seed(
         ("Unconstrained-GRPO", False),
         ("Ellipsoid-GRPO", True),
     ):
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
         t0 = time.perf_counter()
         _restore_lora_weights(peft_model, post_sft_lora)
         torch.manual_seed(seed + 99_000)
@@ -794,6 +871,7 @@ def run_seed(
             grpo_epochs=args.grpo_epochs,
             lambda_tr=1e-3 if use_mizpah else 0.0,
             enable_post_step_jvp=use_mizpah,
+            projection_mode=args.projection_mode,
             project_adamw_momentum=use_mizpah,
             momentum_proj_tol=0.05,
             momentum_damping=0.5,
@@ -814,12 +892,13 @@ def run_seed(
             else []
         )
 
-        # Cumulative training-sampler counters (summed numerators/denominators)
         cum_valid = 0
         cum_correct = 0
         cum_total = 0
         cum_contrast = 0
         cum_groups = 0
+        cum_pred_yes = 0
+        cum_pred_no = 0
         cum_jvp_hits = 0
         train_rewards: List[float] = []
         step_diagnostics: List[Dict[str, Any]] = []
@@ -849,6 +928,8 @@ def run_seed(
             cum_total += counts["n_total"]
             cum_contrast += counts["n_contrast_groups"]
             cum_groups += counts["n_groups"]
+            cum_pred_yes += counts["n_pred_yes"]
+            cum_pred_no += counts["n_pred_no"]
             cum_jvp_hits += int(did_proj)
 
             step_diagnostics.append(
@@ -858,6 +939,8 @@ def run_seed(
                     "n_valid": counts["n_valid"],
                     "n_correct": counts["n_correct"],
                     "n_total": counts["n_total"],
+                    "n_pred_yes": counts["n_pred_yes"],
+                    "n_pred_no": counts["n_pred_no"],
                     "valid_rate": counts["n_valid"] / float(counts["n_total"]),
                     "correct_rate": counts["n_correct"] / float(counts["n_total"]),
                     "n_contrast_groups": counts["n_contrast_groups"],
@@ -895,16 +978,18 @@ def run_seed(
                 checkpoints.append(ckpt)
                 print(
                     f"  [{arm_name:<18} | seed={seed} | step {step_idx:>2}/{args.grpo_steps} | "
-                    f"JVP={cum_jvp_hits}/{step_idx} | smpl_val={ckpt['cum_sampler_valid_rate']*100:.1f}% "
-                    f"smpl_ctr={ckpt['cum_sampler_contrast_frac']*100:.1f}%] "
+                    f"PROJ={cum_jvp_hits}/{step_idx} | smpl_ctr={ckpt['cum_sampler_contrast_frac']*100:.1f}%] "
                     f"ce_d={ckpt['avg_ce_delta']:+.3f} (vnll={ckpt['avg_vnll_delta']:+.3f}, "
                     f"tail={ckpt['avg_tail_comp_delta']:+.3f}) | "
                     f"sst2={ckpt['sst2_acc']*100:.1f}% ag={ckpt['ag_news_acc']*100:.1f}% | "
-                    f"boolq_r={ckpt['boolq_reward']:.4f} (ev_val={ckpt['boolq_eval_valid_rate']*100:.1f}%, "
-                    f"ev_corr={ckpt['boolq_eval_correct_rate']*100:.1f}%)",
+                    f"boolq_r={ckpt['boolq_reward']:.4f} "
+                    f"(Y/N/Inv={ckpt['boolq_eval_pred_yes']}/{ckpt['boolq_eval_pred_no']}/{ckpt['boolq_eval_pred_invalid']})",
                     flush=True,
                 )
 
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)
+        wall_sec = time.perf_counter() - t0
         final_ckpt = checkpoints[-1]
         max_bytes = max(len(raw) for _, raw in witnesses_bytes) if use_mizpah else 0
 
@@ -918,6 +1003,8 @@ def run_seed(
                 "n_valid": cum_valid,
                 "n_correct": cum_correct,
                 "n_total": cum_total,
+                "n_pred_yes": cum_pred_yes,
+                "n_pred_no": cum_pred_no,
                 "valid_answer_rate": cum_valid / float(cum_total),
                 "correct_answer_rate": cum_correct / float(cum_total),
                 "n_contrast_groups": cum_contrast,
@@ -930,7 +1017,7 @@ def run_seed(
             },
             "checkpoints": checkpoints,
             "max_bytes_per_task": max_bytes,
-            "wall_sec": time.perf_counter() - t0,
+            "wall_sec": wall_sec,
         }
 
     return arm_results
@@ -1062,7 +1149,6 @@ def render_summary(
     seeds = list(args.seeds)
     eval_steps = _scheduled_eval_steps(args.grpo_steps, args.eval_every)
 
-    # 1. Aggregate final-step (step 60) summary per arm
     arm_summary: Dict[str, Any] = {}
     for arm in ("Unconstrained-GRPO", "Ellipsoid-GRPO"):
         runs = per_arm[arm]
@@ -1096,7 +1182,6 @@ def render_summary(
             "mean_wall_sec": wall_m,
         }
 
-    # 2. Primary paired equal-step comparison (Ellipsoid - Unconstrained)
     paired_per_seed: List[Dict[str, Any]] = []
     for seed in seeds:
         u = unc_by_seed[seed]
@@ -1137,12 +1222,14 @@ def render_summary(
         "mean_reward_diff": statistics.mean(
             [r["reward_diff_ell_minus_unc"] for r in paired_per_seed]
         ),
+        "mean_abs_reward_gap": statistics.mean(
+            [abs(r["reward_diff_ell_minus_unc"]) for r in paired_per_seed]
+        ),
         "mean_forgetting_diff_pct": statistics.mean(
             [r["forgetting_diff_ell_minus_unc"] * 100 for r in paired_per_seed]
         ),
     }
 
-    # 3. First-crossing reward-target analyses
     target_analyses = {
         f"{tgt:.2f}": _analyze_reward_target(
             seeds, unc_by_seed, ell_by_seed, target=tgt, tol=args.match_tol
@@ -1150,24 +1237,28 @@ def render_summary(
         for tgt in args.reward_targets
     }
 
-    # 4. Render Markdown report
     maj_base = unc_by_seed[seeds[0]]["baseline_step0"]["boolq_eval_majority_baseline"]
     n_eval_bq = unc_by_seed[seeds[0]]["baseline_step0"]["boolq_eval_n"]
+    unc_wall = arm_summary["Unconstrained-GRPO"]["mean_wall_sec"]
+    ell_wall = arm_summary["Ellipsoid-GRPO"]["mean_wall_sec"]
+    wall_ratio = ell_wall / max(unc_wall, 1e-6)
+
     lines = [
         f"# Continual SFT -> Reference-Free Ellipsoid-GRPO ({args.model})",
         "",
         f"- **Pipeline:** SFT (`sst2` -> `ag_news`) -> GRPO (`boolq`, `beta_KL = 0`)",
-        f"- **Precision:** `base_dtype={resolved_dtype}` (`lora=fp32`), `tf32={tf32_active}`",
+        f"- **Projector:** `projection_mode={args.projection_mode}` | **Precision:** `base_dtype={resolved_dtype}` (`lora=fp32`), `tf32={tf32_active}`",
         f"- **Seeds:** {seeds} | **SFT Steps:** {args.sft_steps} (`lr={args.sft_lr}`) | **GRPO Steps:** {args.grpo_steps} (`lr={args.rl_lr}`, `G={args.group_size}`, `T={args.temperature}`, `epochs={args.grpo_epochs}`)",
         f"- **Scheduled Checkpoints:** {eval_steps} | **BoolQ Eval Split:** `n={n_eval_bq}`, majority-class baseline `{maj_base*100:.1f}%`, eval `T={args.eval_temperature}`",
-        f"- **Reward Definition:** `+1.0` exact first-word match (`yes`/`no`), `+0.1` opposite valid `yes`/`no` format bonus, `0.0` off-format",
+        f"- **Reward Definition:** `+1.0` exact first-word match (`yes`/`no`), `+0.1` opposite valid `yes`/`no` format bonus, `0.0` off-format (`R = 0.9*C + 0.1*V`)",
         f"- **MIZPAH:** `d_k={args.d_k}`, `V_k=minimal`, `eps_k={args.eps_k}`, `r_tan={args.tangent_rank}`; `did_jvp_project=True` records steps where post-step feasibility check exceeded `jvp_trigger_tol=1e-4` and projected/shortened the update",
+        f"- **Wall Time / Seed:** Unconstrained `{unc_wall:.1f} s` vs. Ellipsoid `{ell_wall:.1f} s` (`{wall_ratio:.2f}×`)",
         f"- **CE Decomposition:** `Prior CE Delta = Prior Verb NLL Delta + Prior Tail Comp Delta`, where `Tail Comp = softplus(z_tail - z_{{V_k}}) = -log p(V_k | x)`",
         "",
         f"## 1. Equal-Step Aggregate Summary (Step {args.grpo_steps})",
         "",
-        "| Method | SST-2 Acc | AG News Acc | Avg Prior Forget | Prior CE Delta | Prior Verb NLL Delta | Prior Tail Comp Delta | BoolQ Eval Rwd | Eval Valid | Eval Correct | Memory / Task |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Method | SST-2 Acc | AG News Acc | Avg Prior Forget | Prior CE Delta | Prior Verb NLL Delta | Prior Tail Comp Delta | BoolQ Eval Rwd | Eval Valid | Eval Correct | Memory / Task | Wall / Seed |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for arm in ("Unconstrained-GRPO", "Ellipsoid-GRPO"):
         s = arm_summary[arm]
@@ -1181,7 +1272,7 @@ def render_summary(
             f"**{s['boolq_reward']['mean']:.4f} +/- {s['boolq_reward']['std']:.4f}** | "
             f"{s['boolq_eval_valid_rate_pct']['mean']:.1f}% | "
             f"{s['boolq_eval_correct_rate_pct']['mean']:.1f}% | "
-            f"{_fmt_bytes(s['max_bytes_per_task'])} |"
+            f"{_fmt_bytes(s['max_bytes_per_task'])} | {s['mean_wall_sec']:.1f} s |"
         )
 
     lines.extend(
@@ -1288,6 +1379,38 @@ def render_summary(
                 f"\nMatched-pair summary (0/{len(seeds)}): unavailable (no seed pair satisfied dual crossing within <= {ta['tolerance']:.2f})."
             )
 
+    lines.extend(
+        [
+            "",
+            "## 5. Per-Checkpoint BoolQ Predicted Yes/No Counts & Retention Trajectory",
+            "",
+            "| Seed | Arm | Step | Eval Rwd | Correct | Pred Yes / No / Inv | Confusion (TP/FP/TN/FN) | CE Δ (Verb / Tail) |",
+            "|---:|---|---:|---:|---:|---|---|---|",
+        ]
+    )
+    for seed in seeds:
+        base = unc_by_seed[seed]["baseline_step0"]
+        bc = base["boolq_eval_confusion"]
+        lines.append(
+            f"| {seed} | Pre-RL Baseline | 0 | {base['boolq_reward']:.4f} | "
+            f"{base['boolq_eval_correct_rate']*100:.1f}% | "
+            f"{base['boolq_eval_pred_yes']} / {base['boolq_eval_pred_no']} / {base['boolq_eval_pred_invalid']} | "
+            f"{bc['tp']}/{bc['fp']}/{bc['tn']}/{bc['fn']} | +0.0000 (+0.0000 / +0.0000) |"
+        )
+        for arm, run in (
+            ("Unconstrained-GRPO", unc_by_seed[seed]),
+            ("Ellipsoid-GRPO", ell_by_seed[seed]),
+        ):
+            for ck in run["checkpoints"]:
+                cf = ck["boolq_eval_confusion"]
+                lines.append(
+                    f"| {seed} | {arm} | {ck['step']} | {ck['boolq_reward']:.4f} | "
+                    f"{ck['boolq_eval_correct_rate']*100:.1f}% | "
+                    f"{ck['boolq_eval_pred_yes']} / {ck['boolq_eval_pred_no']} / {ck['boolq_eval_pred_invalid']} | "
+                    f"{cf['tp']}/{cf['fp']}/{cf['tn']}/{cf['fn']} | "
+                    f"{ck['avg_ce_delta']:+.4f} ({ck['avg_vnll_delta']:+.4f} / {ck['avg_tail_comp_delta']:+.4f}) |"
+                )
+
     summary_payload = {
         "equal_step_arms": arm_summary,
         "primary_paired": primary_paired,
@@ -1304,6 +1427,13 @@ def main() -> None:
     parser.add_argument("--model", type=str, default="HuggingFaceTB/SmolLM2-135M")
     parser.add_argument("--base-dtype", type=str, choices=["fp32", "bf16"], default="fp32")
     parser.add_argument("--no-tf32", action="store_true", help="Disable CUDA TF32 Tensor Cores.")
+    parser.add_argument(
+        "--projection-mode",
+        type=str,
+        choices=["newton_dykstra", "tangent_jvp"],
+        default="newton_dykstra",
+        help="Post-step feasibility projector: newton_dykstra (v1.2 fast) or tangent_jvp (v1.1).",
+    )
     parser.add_argument("--seeds", type=int, nargs="+", default=[42, 43, 44])
     parser.add_argument("--sft-steps", type=int, default=15 if is_cpu else 30)
     parser.add_argument("--grpo-steps", type=int, default=10 if is_cpu else 60)
@@ -1335,17 +1465,17 @@ def main() -> None:
     parser.add_argument("--max-jvp-iters", type=int, default=1 if is_cpu else 2)
     parser.add_argument("--eps-k", type=float, default=0.35)
     parser.add_argument("--al-rho", type=float, default=10.0)
-    parser.add_argument("--out-json", type=str, default="results/hf_sft_then_grpo_qwen25_05b_stress.json")
-    parser.add_argument("--out-md", type=str, default="results/hf_sft_then_grpo_qwen25_05b_stress.md")
+    parser.add_argument("--out-json", type=str, default="results/hf_sft_then_grpo_qwen25_05b_stress_v12.json")
+    parser.add_argument("--out-md", type=str, default="results/hf_sft_then_grpo_qwen25_05b_stress_v12.md")
     args = parser.parse_args()
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     tf32_active = _configure_cuda_precision(device, enable_tf32=not args.no_tf32)
     base_dtype, resolved_dtype = _resolve_base_dtype(args.base_dtype, device)
     print(
-        f"Device={device} | Model={args.model} | base_dtype={resolved_dtype} (lora=fp32) | "
-        f"tf32={tf32_active} | Seeds={args.seeds} | sft_steps={args.sft_steps} | "
-        f"grpo_steps={args.grpo_steps} (eval_every={args.eval_every}) | "
+        f"Device={device} | Model={args.model} | proj={args.projection_mode} | "
+        f"base_dtype={resolved_dtype} (lora=fp32) | tf32={tf32_active} | Seeds={args.seeds} | "
+        f"sft_steps={args.sft_steps} | grpo_steps={args.grpo_steps} (eval_every={args.eval_every}) | "
         f"rl_lr={args.rl_lr} | G={args.group_size} | T={args.temperature} | eps_k={args.eps_k}",
         flush=True,
     )
